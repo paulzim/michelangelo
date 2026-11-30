@@ -28,10 +28,14 @@
 #      running. So also require every node's kubelet Lease to renew. Restart
 #      any node container that stays NotReady or never renews (gotcha #32
 #      addendum, #39). Must run before step 5: a node NotReady for >300s
-#      evicts the mysql/minio bare Pods.
-#   5. mysql/minio bare Pods: delete evicted/terminal ones and reapply missing
-#      manifests (gotchas #9/#22/#28), pinned to the node holding their
-#      node-local hostPath data (gotcha #39).
+#      evicts the mysql and object-store bare Pods.
+#   5. mysql + object-store bare Pods: detect the backend the way `ma sandbox
+#      sync` does (seaweedfs, the default since upstream #2367, or the
+#      deprecated minio), stop if both backends' Pods exist, then delete
+#      evicted/terminal Pods and reapply missing manifests (gotchas #9/#22/#28),
+#      pinned to the node holding their node-local hostPath data (gotcha #39).
+#      Never creates the other backend's Pod: sync refuses to run while both
+#      exist.
 #   6. Re-import locally-built images into k3d, before sync references them.
 #   7. Delete app Deployments carrying a kubectl field-manager lock (e.g. from
 #      `kubectl set image`) so Helm's server-side apply can't conflict
@@ -53,8 +57,9 @@
 #      (gotcha #36). Nodes never refresh a cached `:main` on their own.
 #  12. Backfill compute-cluster CRD/RBAC/secrets (gotcha #4).
 #  13. Make the michelangelo-config ConfigMap's S3 credentials, which Ray and
-#      Spark task pods use, match what MinIO actually boots with (gotcha #38).
-#      Only `ma sandbox create` writes that ConfigMap.
+#      Spark task pods use, match what the object store actually boots with
+#      (gotcha #38). Since upstream #2314 sync rewrites them from the
+#      object-storage-credentials Secret; SKIP_SYNC=1 runs don't sync.
 #  14. Ensure the ma-examples namespace + Project CR (gotchas #10/#11).
 #  15. Verify/register the Cadence domain (gotcha #5).
 #  16. Clean zombie RayClusters (both CRD groups) and failed pods (gotcha #13).
@@ -89,13 +94,15 @@
 #   SKIP_SYNC            — 1 = don't run `ma sandbox sync` (steps 7/8), so the michelangelo
 #                          MySQL database survives. Only for restarts: it can't recreate missing
 #                          Deployments or apply values-local.yaml (default: 0).
-#   DATA_NODE            — node to pin a recreated mysql/minio pod to, instead of the node
-#                          with the newest /shared/mysql-data or /shared/minio-data (step 5)
+#   DATA_NODE            — node to pin a recreated mysql or object-store pod to, instead of
+#                          the node with the newest data under /shared/mysql-data,
+#                          /shared/objectstore-data (seaweedfs) or /shared/minio-data (step 5)
 #
 # Exit codes:
 #   0 = completed, all pods healthy (excluding IGNORE_PODS)
-#   1 = blocked: missing tool/cluster, wedged Docker ports, nodes not Ready, mysql/minio stuck
-#       terminating, sync's helm step failed, or SKIP_SYNC=1 with app Deployments missing
+#   1 = blocked: missing tool/cluster, wedged Docker ports, nodes not Ready, both object-store
+#       backends' Pods present, mysql/object-store pod stuck terminating, sync's helm step
+#       failed, or SKIP_SYNC=1 with app Deployments missing
 #   2 = completed, but some pods are still unhealthy or app images still stale (listed at the end)
 
 set -euo pipefail
@@ -104,11 +111,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 PYTHON_DIR="$REPO_ROOT/python"
 PROJECT_YAML="$PYTHON_DIR/examples/config/project.yaml"
-MYSQL_YAML="$PYTHON_DIR/michelangelo/cli/sandbox/resources/mysql.yaml"
-MINIO_YAML="$PYTHON_DIR/michelangelo/cli/sandbox/resources/minio.yaml"
-MINIO_CREDS_YAML="$PYTHON_DIR/michelangelo/cli/sandbox/resources/minio-credentials.yaml"
-BUCKET_SETUP_YAML="$PYTHON_DIR/michelangelo/cli/sandbox/resources/sandbox-bucket-setup.yaml"
-MA_CONFIG_YAML="$PYTHON_DIR/michelangelo/cli/sandbox/resources/michelangelo-config.yaml"
+RESOURCES_DIR="$PYTHON_DIR/michelangelo/cli/sandbox/resources"
+MYSQL_YAML="$RESOURCES_DIR/mysql.yaml"
+BUCKET_SETUP_YAML="$RESOURCES_DIR/sandbox-bucket-setup.yaml"
+MA_CONFIG_YAML="$RESOURCES_DIR/michelangelo-config.yaml"
+# Credential Secrets `ma sandbox sync` creates when absent (_ensure_credentials_secret).
+CREDENTIAL_SECRETS=(object-storage-credentials aws-credentials minio-credentials)
 
 CLUSTER_NAME="${CLUSTER_NAME:-michelangelo-sandbox}"
 NAMESPACE="${NAMESPACE:-default}"
@@ -130,11 +138,16 @@ DATA_NODE="${DATA_NODE:-}"
 
 CA_MOUNT_DEST="/etc/ssl/certs/ca-certificates.crt"
 APP_DEPLOYMENTS=(michelangelo-apiserver michelangelo-controllermgr michelangelo-worker michelangelo-ui)
-# What sync restarts, plus history-server, which crash-loops while MinIO is down (gotcha #28).
+# What sync restarts, plus history-server, which crash-loops while the object store is down
+# (gotcha #28).
 RESTART_DEPLOYMENTS=(michelangelo-apiserver michelangelo-controllermgr michelangelo-worker history-server)
 TOTAL_STEPS=16
 STALE_IMAGES=()
 STEP=0
+# Set in step 5 from the backend the cluster runs: seaweedfs or minio.
+OBJECT_STORE=""
+STORE_YAML=""
+STORE_DATA_DIR=""
 
 log() { echo "[recover] $*"; }
 step() { STEP=$((STEP + 1)); log "Step ${STEP}/${TOTAL_STEPS}: $*"; }
@@ -513,12 +526,52 @@ except Exception:
 ' || true
 }
 
-# Prints MinIO's root user and password, one per line, as the live minio Pod
-# boots with them (literal env value or secretKeyRef). Falls back to the
-# minio-credentials Secret; prints nothing if neither can be read.
-minio_root_creds() {
-  kubectl get pod minio -n "$NAMESPACE" -o json 2>/dev/null | NS="$NAMESPACE" python3 -c '
+# Prints the object-store backend this cluster runs, decided the way `ma sandbox
+# sync` does (_resolve_object_store): the objectstore Service's selector, which
+# survives a Pod deletion; else whichever backend Pod exists; else a legacy
+# NodePort minio Service (clusters from before the objectstore rename); else
+# seaweedfs, the default for new sandboxes. Prints "both" if both backend Pods
+# exist and no selector decides. Returns 1 if a lookup fails, so an unreadable
+# cluster is never mistaken for one without an object store.
+detect_object_store() {
+  local v has_minio has_seaweedfs
+  v="$(kubectl get svc objectstore -n "$NAMESPACE" --ignore-not-found=true \
+    -o jsonpath='{.spec.selector.app}')" || return 1
+  case "$v" in
+    minio | seaweedfs) echo "$v"; return 0 ;;
+  esac
+  has_minio="$(kubectl get pod minio -n "$NAMESPACE" --ignore-not-found=true -o name)" || return 1
+  has_seaweedfs="$(kubectl get pod seaweedfs -n "$NAMESPACE" --ignore-not-found=true -o name)" || return 1
+  if [ -n "$has_minio" ] && [ -n "$has_seaweedfs" ]; then
+    echo both
+  elif [ -n "$has_minio" ]; then
+    echo minio
+  elif [ -n "$has_seaweedfs" ]; then
+    echo seaweedfs
+  else
+    v="$(kubectl get svc minio -n "$NAMESPACE" --ignore-not-found=true -o jsonpath='{.spec.type}')" || return 1
+    if [ "$v" = "NodePort" ]; then echo minio; else echo seaweedfs; fi
+  fi
+}
+
+# Prints the object store's S3 access key and secret, one per line, as the live
+# $OBJECT_STORE Pod boots with them (literal env value or secretKeyRef):
+# AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY for seaweedfs, MINIO_ROOT_USER/
+# MINIO_ROOT_PASSWORD for minio. Falls back to the Secret that backend's
+# manifest reads (object-storage-credentials or minio-credentials); prints
+# nothing if neither can be read.
+store_creds() {
+  kubectl get pod "$OBJECT_STORE" -n "$NAMESPACE" -o json 2>/dev/null | \
+    NS="$NAMESPACE" BACKEND="$OBJECT_STORE" python3 -c '
 import base64, json, os, subprocess, sys
+
+BACKEND = os.environ["BACKEND"]
+if BACKEND == "seaweedfs":
+    ENV_VARS = ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY")
+    FALLBACK_SECRET = "object-storage-credentials"
+else:
+    ENV_VARS = ("MINIO_ROOT_USER", "MINIO_ROOT_PASSWORD")
+    FALLBACK_SECRET = "minio-credentials"
 
 def secret_value(name, key):
     out = subprocess.run(
@@ -536,13 +589,15 @@ def from_pod():
         return None
     if not containers:
         return None
-    c = next((c for c in containers if c.get("name") == "minio"), containers[0])
+    c = next((c for c in containers if c.get("name") == BACKEND), containers[0])
     env = {e.get("name"): e for e in c.get("env", [])}
-    if "MINIO_ROOT_USER" not in env and "MINIO_ROOT_PASSWORD" not in env:
-        # MinIO uses its built-in default when neither is set (minio.yaml before #2219).
-        return None if c.get("envFrom") else ["minioadmin", "minioadmin"]
+    if not any(v in env for v in ENV_VARS):
+        if BACKEND == "minio" and not c.get("envFrom"):
+            # MinIO uses its built-in default when neither is set (minio.yaml before #2219).
+            return ["minioadmin", "minioadmin"]
+        return None
     values = []
-    for var in ("MINIO_ROOT_USER", "MINIO_ROOT_PASSWORD"):
+    for var in ENV_VARS:
         e = env.get(var, {})
         if "value" in e:
             values.append(e["value"])
@@ -556,7 +611,7 @@ def from_pod():
 
 creds = from_pod()
 if creds is None:
-    creds = [secret_value("minio-credentials", k) for k in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY")]
+    creds = [secret_value(FALLBACK_SECRET, k) for k in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY")]
 if all(creds):
     print(creds[0])
     print(creds[1])
@@ -687,7 +742,7 @@ while true; do
     fi
   fi
   if [ "$now" -ge "$deadline" ]; then
-    log "ERROR — nodes not Ready+stable after ${NODE_READY_TIMEOUT}s; stopping before anything touches mysql/minio."
+    log "ERROR — nodes not Ready+stable after ${NODE_READY_TIMEOUT}s; stopping before anything touches mysql or the object store."
     log "  Inspect: kubectl describe node <name> | tail -30"
     log "           docker inspect -f '{{json .State}}' <node container>"
     log "  A node that never renews its Lease often recovers after another 'docker restart <node container>'."
@@ -697,12 +752,29 @@ while true; do
 done
 
 # ---------------------------------------------------------------------------
-# 5. mysql/minio bare Pods
+# 5. mysql + object-store bare Pods
 # ---------------------------------------------------------------------------
-step "checking mysql/minio pods in namespace '$NAMESPACE'"
+step "checking mysql and object-store pods in namespace '$NAMESPACE'"
+OBJECT_STORE="$(detect_object_store)" || \
+  die "couldn't read the object-store state (objectstore Service / minio + seaweedfs Pods); nothing was changed. Check kubectl access and rerun."
+if [ "$OBJECT_STORE" = "both" ]; then
+  die "both a minio and a seaweedfs Pod exist and the objectstore Service selects neither, so 'ma sandbox sync' would refuse. Check which holds your data (kubectl get pods minio seaweedfs -n $NAMESPACE -o wide), then delete the other Pod. Deleting a Pod keeps its hostPath data."
+fi
+case "$OBJECT_STORE" in
+  seaweedfs) STORE_YAML="$RESOURCES_DIR/weed-server.yaml"; STORE_DATA_DIR=/shared/objectstore-data; other_store=minio ;;
+  *) STORE_YAML="$RESOURCES_DIR/minio.yaml"; STORE_DATA_DIR=/shared/minio-data; other_store=seaweedfs ;;
+esac
+log "  object store: $OBJECT_STORE (Pod '$OBJECT_STORE', data under $STORE_DATA_DIR)"
+if [ "$OBJECT_STORE" = minio ]; then
+  log "  NOTE — minio is deprecated as the sandbox object store; seaweedfs needs 'ma sandbox delete' + 'create'."
+fi
+if [ -n "$(kubectl get pod "$other_store" -n "$NAMESPACE" --ignore-not-found=true -o name 2>/dev/null || true)" ]; then
+  die "this cluster runs $OBJECT_STORE (objectstore Service selector), but a $other_store Pod also exists, so 'ma sandbox sync' would refuse. (Copies of this script from before the SeaweedFS port reapplied minio.yaml on any cluster.) Unless it holds data you need, delete it: kubectl delete pod $other_store -n $NAMESPACE (its hostPath data stays)."
+fi
 mysql_missing=0
-minio_missing=0
-for p in mysql minio; do
+store_missing=0
+for p in mysql "$OBJECT_STORE"; do
+  if [ "$p" = mysql ]; then dir=/shared/mysql-data; else dir="$STORE_DATA_DIR"; fi
   if pod_usable "$p"; then
     continue
   fi
@@ -710,35 +782,44 @@ for p in mysql minio; do
     log "  $p pod exists but is not Running/Pending (evicted, or terminating after a node was NotReady) — deleting it"
     kubectl delete pod "$p" -n "$NAMESPACE" --ignore-not-found --wait=true --timeout=120s >/dev/null 2>&1 || true
     if kubectl get pod "$p" -n "$NAMESPACE" >/dev/null 2>&1; then
-      die "the $p pod still exists 120s after deletion, so its node's kubelet hasn't finished terminating it. Don't force-delete it: the old container may still hold /shared/$p-data. Check: kubectl get pod $p -n $NAMESPACE -o wide ; kubectl get nodes"
+      die "the $p pod still exists 120s after deletion, so its node's kubelet hasn't finished terminating it. Don't force-delete it: the old container may still hold $dir. Check: kubectl get pod $p -n $NAMESPACE -o wide ; kubectl get nodes"
     fi
   fi
-  if [ "$p" = "mysql" ]; then
+  if [ "$p" = mysql ]; then
     mysql_missing=1
   else
-    minio_missing=1
+    store_missing=1
   fi
 done
-if [ "$mysql_missing" -eq 0 ] && [ "$minio_missing" -eq 0 ]; then
-  log "  mysql and minio pods already present — skipping."
+if [ "$mysql_missing" -eq 0 ] && [ "$store_missing" -eq 0 ]; then
+  log "  mysql and $OBJECT_STORE pods already present — skipping."
 else
   if [ "$mysql_missing" -eq 1 ]; then
     log "  mysql pod missing"
     recreate_data_pod mysql "$MYSQL_YAML" /shared/mysql-data
   fi
-  if [ "$minio_missing" -eq 1 ]; then
-    log "  minio pod missing"
-    recreate_data_pod minio "$MINIO_YAML" /shared/minio-data
-    for extra in "$MINIO_CREDS_YAML" "$BUCKET_SETUP_YAML"; do
-      if [ -f "$extra" ]; then
-        log "  minio was missing — also reapplying $extra (gotcha #28)"
-        kubectl apply -f "$extra" >/dev/null
+  if [ "$store_missing" -eq 1 ]; then
+    log "  $OBJECT_STORE pod missing"
+    # The store Pod reads its root login from one of these Secrets, so they
+    # must exist first. Create-only, like sync: custom credentials survive.
+    for s in "${CREDENTIAL_SECRETS[@]}"; do
+      if ! kubectl get secret "$s" -n "$NAMESPACE" >/dev/null 2>&1 && [ -f "$RESOURCES_DIR/$s.yaml" ]; then
+        log "  Secret $s is missing — applying its defaults from $RESOURCES_DIR/$s.yaml (gotcha #28)"
+        kubectl apply -n "$NAMESPACE" -f "$RESOURCES_DIR/$s.yaml" >/dev/null
       fi
     done
+    recreate_data_pod "$OBJECT_STORE" "$STORE_YAML" "$STORE_DATA_DIR"
+    if [ -f "$BUCKET_SETUP_YAML" ]; then
+      # Reapplying a finished Job is a no-op, so delete it first to make it run
+      # again. It creates only buckets that don't exist yet.
+      log "  $OBJECT_STORE was missing — rerunning the bucket-setup Job from $BUCKET_SETUP_YAML (gotcha #28)"
+      kubectl delete job sandbox-bucket-setup -n "$NAMESPACE" --ignore-not-found >/dev/null 2>&1 || true
+      kubectl apply -n "$NAMESPACE" -f "$BUCKET_SETUP_YAML" >/dev/null
+    fi
   fi
-  log "  waiting for mysql/minio pods to become ready (timeout 120s)"
-  kubectl wait --for=condition=ready pod/mysql pod/minio -n "$NAMESPACE" --timeout=120s || \
-    log "  WARNING — mysql/minio did not report ready in time; continuing anyway."
+  log "  waiting for mysql/$OBJECT_STORE pods to become ready (timeout 120s)"
+  kubectl wait --for=condition=ready pod/mysql "pod/$OBJECT_STORE" -n "$NAMESPACE" --timeout=120s || \
+    log "  WARNING — mysql/$OBJECT_STORE did not report ready in time; continuing anyway."
 fi
 
 # ---------------------------------------------------------------------------
@@ -805,8 +886,9 @@ if [ "$SKIP_SYNC" = "1" ]; then
   if [ -f "$VALUES_LOCAL" ]; then
     log "  $VALUES_LOCAL is only applied by a sync; Deployments keep their current images."
   fi
-  # Like sync's own restarts: resets crash-loop backoff from while mysql/minio
-  # were down, and picks up local images step 6 re-imported under the same tag.
+  # Like sync's own restarts: resets crash-loop backoff from while mysql or the
+  # object store was down, and picks up local images step 6 re-imported under
+  # the same tag.
   for d in "${RESTART_DEPLOYMENTS[@]}"; do
     if kubectl get deployment "$d" -n "$NAMESPACE" >/dev/null 2>&1; then
       kubectl rollout restart "deployment/$d" -n "$NAMESPACE" >/dev/null
@@ -1078,15 +1160,18 @@ fi
 # 13. Task-pod S3 credentials
 # ---------------------------------------------------------------------------
 # Ray and Spark task pods read S3 settings from michelangelo-config via
-# envFrom. Only `ma sandbox create` writes it, so a sandbox created before the
-# minioadmin -> michelangeloadmin rename keeps the old key. Only the two
-# credential keys are synced; REGISTRY_NAMESPACE and the rest are left alone.
-step "checking michelangelo-config S3 credentials against MinIO's (gotcha #38)"
-minio_creds="$(minio_root_creds)"
-minio_user="$(printf '%s\n' "$minio_creds" | sed -n 1p)"
-minio_password="$(printf '%s\n' "$minio_creds" | sed -n 2p)"
-if [ -z "$minio_user" ] || [ -z "$minio_password" ]; then
-  log "  WARNING — could not read MinIO's root credentials (minio pod or minio-credentials Secret); skipping."
+# envFrom. `ma sandbox create` writes it, and since upstream #2314 so does sync,
+# copying object-storage-credentials. A SKIP_SYNC=1 run never syncs, and on a
+# minio cluster the server reads minio-credentials instead, so the two can
+# diverge. Only the two credential keys are synced; REGISTRY_NAMESPACE and the
+# rest are left alone.
+step "checking michelangelo-config S3 credentials against the $OBJECT_STORE object store's (gotcha #38)"
+store_creds_out="$(store_creds)"
+store_user="$(printf '%s\n' "$store_creds_out" | sed -n 1p)"
+store_password="$(printf '%s\n' "$store_creds_out" | sed -n 2p)"
+if [ "$OBJECT_STORE" = seaweedfs ]; then fallback_secret=object-storage-credentials; else fallback_secret=minio-credentials; fi
+if [ -z "$store_user" ] || [ -z "$store_password" ]; then
+  log "  WARNING — could not read $OBJECT_STORE's credentials ($OBJECT_STORE pod or $fallback_secret Secret); skipping."
 else
   if ! kubectl get configmap michelangelo-config -n "$NAMESPACE" >/dev/null 2>&1; then
     if [ -f "$MA_CONFIG_YAML" ]; then
@@ -1099,20 +1184,20 @@ else
   if kubectl get configmap michelangelo-config -n "$NAMESPACE" >/dev/null 2>&1; then
     cm_user="$(kubectl get configmap michelangelo-config -n "$NAMESPACE" -o jsonpath='{.data.AWS_ACCESS_KEY_ID}' 2>/dev/null || true)"
     cm_password="$(kubectl get configmap michelangelo-config -n "$NAMESPACE" -o jsonpath='{.data.AWS_SECRET_ACCESS_KEY}' 2>/dev/null || true)"
-    if [ "$cm_user" = "$minio_user" ] && [ "$cm_password" = "$minio_password" ]; then
-      log "  credentials match MinIO's (access key '$minio_user')."
+    if [ "$cm_user" = "$store_user" ] && [ "$cm_password" = "$store_password" ]; then
+      log "  credentials match $OBJECT_STORE's (access key '$store_user')."
     else
-      if [ "$cm_user" = "$minio_user" ]; then
-        log "  access key '$minio_user' matches, but the secret key differs — patching."
+      if [ "$cm_user" = "$store_user" ]; then
+        log "  access key '$store_user' matches, but the secret key differs — patching."
       else
-        log "  ConfigMap has access key '${cm_user:-<unset>}', MinIO uses '$minio_user' — patching."
+        log "  ConfigMap has access key '${cm_user:-<unset>}', $OBJECT_STORE uses '$store_user' — patching."
       fi
       patch_file="$(mktemp)"
-      MINIO_USER="$minio_user" MINIO_PASSWORD="$minio_password" python3 -c '
+      STORE_USER="$store_user" STORE_PASSWORD="$store_password" python3 -c '
 import json, os
 print(json.dumps({"data": {
-    "AWS_ACCESS_KEY_ID": os.environ["MINIO_USER"],
-    "AWS_SECRET_ACCESS_KEY": os.environ["MINIO_PASSWORD"],
+    "AWS_ACCESS_KEY_ID": os.environ["STORE_USER"],
+    "AWS_SECRET_ACCESS_KEY": os.environ["STORE_PASSWORD"],
 }}))
 ' > "$patch_file"
       kubectl patch configmap michelangelo-config -n "$NAMESPACE" --type merge --patch-file "$patch_file" >/dev/null
