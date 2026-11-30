@@ -48,12 +48,99 @@ class TestLightningTrainerParam:
         param = _make_param()
         assert param.batch_size == 8
         assert param.num_shuffle_batches == 10
+        assert param.val_batch_size is None
         assert param.num_epochs == 1  # _UNSET → 1 in __post_init__
         assert param.data_collate_fn is None
         assert param.lightning_trainer_kwargs == {}
         assert param.transfer_learning_spec is None
         assert param.incremental_training_spec is None
         assert param.initial_weights_path is None
+
+    def test_prefetch_and_upload_async_defaults(self):
+        """New options default to Ray Data's prefetch and synchronous upload."""
+        param = _make_param()
+        assert param.prefetch_batches == 1
+        assert param.upload_async is False
+
+    @pytest.mark.parametrize("value", [-1, True, 1.5, "2", None])
+    def test_invalid_prefetch_batches_rejected(self, value):
+        """``prefetch_batches`` must be an integer >= 0 (bool is rejected)."""
+        with pytest.raises(ValueError, match="prefetch_batches"):
+            _make_param(prefetch_batches=value)
+
+    @pytest.mark.parametrize("value", [0, 1, 8])
+    def test_valid_prefetch_batches_accepted(self, value):
+        """Zero and positive integers are accepted."""
+        assert _make_param(prefetch_batches=value).prefetch_batches == value
+
+    @pytest.mark.parametrize("value", [1, 0, "true", None])
+    def test_invalid_upload_async_rejected(self, value):
+        """``upload_async`` must be a real ``bool``."""
+        with pytest.raises(ValueError, match="upload_async"):
+            _make_param(upload_async=value)
+
+    def test_new_fields_are_last(self):
+        """The new options are the final dataclass fields (positional safety)."""
+        import dataclasses
+
+        names = [f.name for f in dataclasses.fields(LightningTrainerParam)]
+        assert names[-5:] == [
+            "prefetch_batches",
+            "upload_async",
+            "drop_last",
+            "val_batch_size",
+            "random_seed",
+        ]
+
+    def test_random_seed_defaults_to_none(self):
+        """Seeding is opt-in."""
+        assert _make_param().random_seed is None
+
+    @pytest.mark.parametrize("value", [0, 1, 42, 2**32 - 1])
+    def test_valid_random_seed_accepted(self, value):
+        """Non-negative integers are accepted."""
+        assert _make_param(random_seed=value).random_seed == value
+
+    @pytest.mark.parametrize("value", [-1, 2**32, True, False, 1.5, "7", [1]])
+    def test_invalid_random_seed_rejected(self, value):
+        """Negative numbers, booleans, floats and strings are rejected."""
+        with pytest.raises(ValueError, match="random_seed"):
+            _make_param(random_seed=value)
+
+    @pytest.mark.parametrize("value", [None, 7])
+    def test_random_seed_reaches_loop_config(self, value):
+        """``random_seed`` is forwarded to workers via ``train_loop_config``."""
+        param = _make_param(random_seed=value)
+        with patch(
+            "michelangelo.lib.trainer.torch.pytorch_lightning."
+            "lightning_trainer.TorchTrainer.__init__",
+            return_value=None,
+        ) as mock_super:
+            LightningTrainer(trainer_param=param)
+        assert mock_super.call_args.kwargs["train_loop_config"]["random_seed"] == value
+
+    def test_prefetch_and_upload_async_reach_loop_config(self):
+        """The new options are forwarded to workers via ``train_loop_config``."""
+        param = _make_param(prefetch_batches=6, upload_async=True)
+        with patch(
+            "michelangelo.lib.trainer.torch.pytorch_lightning."
+            "lightning_trainer.TorchTrainer.__init__",
+            return_value=None,
+        ) as mock_super:
+            LightningTrainer(trainer_param=param)
+        loop_cfg = mock_super.call_args.kwargs["train_loop_config"]
+        assert loop_cfg["prefetch_batches"] == 6
+        assert loop_cfg["upload_async"] is True
+
+    def test_val_batch_size_accepted(self):
+        """A positive integer ``val_batch_size`` is stored."""
+        assert _make_param(val_batch_size=64).val_batch_size == 64
+
+    @pytest.mark.parametrize("bad", [0, -1, True, 1.5, "8"])
+    def test_invalid_val_batch_size_raises(self, bad):
+        """Zero, negative, bool and non-integer values are rejected."""
+        with pytest.raises(ValueError, match="val_batch_size"):
+            _make_param(val_batch_size=bad)
 
     def test_training_observer_defaults_to_none(self):
         """``training_observer`` defaults to ``None`` when omitted."""

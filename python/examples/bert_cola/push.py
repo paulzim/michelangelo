@@ -54,7 +54,7 @@ def push_step(assembled: AssembledModel) -> list[PusherResult]:
         if not endpoint:
             raise ValueError(
                 f"AWS_ENDPOINT_URL={s3_endpoint!r} is missing a scheme. "
-                "Use a full URL like http://minio:9091"
+                "Use a full URL like http://objectstore:9091"
             )
         bucket = (
             os.environ.get("AWS_S3_BUCKET")
@@ -62,18 +62,23 @@ def push_step(assembled: AssembledModel) -> list[PusherResult]:
             .removeprefix("s3://")
             .split("/")[0]
         )
-        from michelangelo.lib.artifact_manager.minio_backend import MinioStorageBackend
+        from michelangelo.lib.artifact_manager.fsspec_backend import (
+            FsspecStorageBackend,
+            s3_storage_options,
+        )
 
-        storage_backend = MinioStorageBackend(
-            endpoint=endpoint,
-            bucket=bucket,
-            access_key=os.environ.get("AWS_ACCESS_KEY_ID", ""),
-            secret_key=os.environ.get("AWS_SECRET_ACCESS_KEY", ""),
-            secure=parsed.scheme == "https",
+        storage_backend = FsspecStorageBackend(
+            f"s3://{bucket}",
+            s3_storage_options(
+                endpoint,
+                access_key=os.environ.get("AWS_ACCESS_KEY_ID", ""),
+                secret_key=os.environ.get("AWS_SECRET_ACCESS_KEY", ""),
+                secure=parsed.scheme == "https",
+            ),
             create_bucket_if_missing=True,
         )
         log.info(
-            "push_step: using MinioStorageBackend (remote) -> %s",
+            "push_step: using FsspecStorageBackend (remote) -> %s",
             storage_backend.get_storage_location(),
         )
     else:

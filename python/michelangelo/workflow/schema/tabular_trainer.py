@@ -81,7 +81,11 @@ class ColumnConfig:
     """Schema descriptor for a single model input, output, or label column.
 
     Attributes:
-        data_type: PyTorch dtype string, e.g. ``"torch.float32"``.
+        data_type: PyTorch dtype string, e.g. ``"torch.float32"``, or
+            ``"string"`` for text and bytes columns, which are kept as-is and
+            not cast to a number. An unsupported value is rejected when the
+            model schema or sample data is built, with an error that lists the
+            supported values.
         shape: Tensor shape *excluding* the batch dimension, e.g. ``[128]``
             for a 128-element embedding. Defaults to ``[]``, i.e. a scalar
             column -- the common tabular case.
@@ -459,7 +463,9 @@ class CheckpointConfig:
     for future mid-epoch checkpointing (``save_every_n_steps``,
     ``random_seed``). Both additions are gated in the dispatcher — setting
     ``save_every_n_steps`` raises ``NotImplementedError`` at runtime until
-    the mid-epoch checkpoint planner is ported.
+    the mid-epoch checkpoint planner is ported. A further field,
+    ``upload_async``, opts in to overlapping the epoch-end checkpoint upload
+    with training.
 
     Attributes:
         num_to_keep: Maximum number of checkpoints to retain. ``None`` keeps
@@ -472,12 +478,25 @@ class CheckpointConfig:
             steps. Must be ``>= 1`` when set. Currently gated — raises
             ``NotImplementedError`` in the dispatcher.
         random_seed: Optional shuffle seed for chunk-based mid-epoch reads.
-            Currently gated with ``save_every_n_steps``.
+            Currently gated with ``save_every_n_steps``. Unrelated to the
+            trainer-level ``LightningTrainerConfig.random_seed``.
+        upload_async: When ``True``, upload the epoch-end checkpoint on a
+            background thread managed by Ray Train instead of blocking
+            training until the upload finishes. Ray removes the local
+            checkpoint directory once the upload completes and flushes
+            pending uploads before training finishes; an upload failure is
+            raised by Ray Train rather than swallowed. The upload destination
+            is the run's ``storage_path``, so any filesystem supported by
+            Ray Train works. Requires a Ray version that provides
+            ``ray.train.CheckpointUploadMode``; on older Ray a warning is
+            logged and the default synchronous upload is used. Applies to the
+            data-parallel epoch-end checkpoint only. Defaults to ``False``.
 
     Raises:
         ConfigurationError: If ``save_every_n_steps`` is set to a value
             less than 1. Set it to ``None`` (the default) to disable
-            mid-epoch checkpointing.
+            mid-epoch checkpointing. Also raised if ``upload_async`` is not
+            a bool.
 
     Example:
         >>> CheckpointConfig(num_to_keep=3, checkpoint_score_attribute="val_loss",
@@ -490,13 +509,18 @@ class CheckpointConfig:
     checkpoint_score_order: CheckpointScoreOrder = CheckpointScoreOrder.MAX
     save_every_n_steps: int | None = None
     random_seed: int | None = None
+    upload_async: bool = False
 
     def __post_init__(self) -> None:
-        """Validate save_every_n_steps is a positive integer when set."""
+        """Validate save_every_n_steps and upload_async."""
         if self.save_every_n_steps is not None and self.save_every_n_steps < 1:
             raise ConfigurationError(
                 f"save_every_n_steps must be >= 1, got {self.save_every_n_steps}."
                 " Set it to None to disable mid-epoch checkpointing."
+            )
+        if not isinstance(self.upload_async, bool):
+            raise ConfigurationError(
+                f"upload_async must be a bool, got {self.upload_async!r}."
             )
 
 
@@ -532,7 +556,9 @@ class LightningTrainerKwargs:
         limit_train_batches: Fraction of training batches to use each epoch.
         limit_train_batches_count: Exact number of training batches per epoch.
         limit_val_batches: Fraction of validation batches.
-        limit_val_batches_count: Exact number of validation batches.
+        limit_val_batches_count: Exact number of validation batches. Both
+            validation limits are sized by ``BatchIterConfig.val_batch_size``,
+            falling back to ``batch_size`` when it is unset.
         limit_test_batches: Fraction of test batches.
         limit_test_batches_count: Exact number of test batches.
         limit_predict_batches: Fraction of prediction batches.
@@ -716,6 +742,19 @@ class LightningTrainerConfig:
         transfer_learning_spec: Transfer-learning spec config. Setting this
             raises ``NotImplementedError`` until the spec builder is ported.
         incremental_training_mode: Incremental training mode config.
+        random_seed: Optional integer seed in ``0..2**32 - 1`` (the range
+            Lightning accepts). When set, every training worker calls
+            ``pytorch_lightning.seed_everything(random_seed, workers=True)``
+            before building the dataloaders and the model. Every worker uses
+            the same seed, so dropout masks are the same across data shards.
+            Unrelated to ``checkpoint_config.random_seed``, which is reserved
+            for chunk-based mid-epoch reads. Defaults to ``None`` (no
+            seeding).
+
+    Raises:
+        ConfigurationError: If a column spec has an empty or duplicate name,
+            or if ``random_seed`` is neither ``None`` nor an integer in
+            ``0..2**32 - 1``.
 
     Example:
         >>> from michelangelo.workflow.schema.tabular_trainer import (
@@ -744,16 +783,28 @@ class LightningTrainerConfig:
     experiment_tracker: ExperimentTrackerConfig | None = None
     transfer_learning_spec: TransferLearningSpecConfig | None = None
     incremental_training_mode: IncrementalTrainingModeConfig | None = None
+    random_seed: int | None = None
 
     def __post_init__(self) -> None:
-        """Validate column specs at construction time.
+        """Validate column specs and ``random_seed`` at construction time.
 
         Raises:
             ConfigurationError: If a column spec has an empty or duplicate
-                name, or an entry that is not a ``ColumnConfig``.
+                name, or an entry that is not a ``ColumnConfig``, or if
+                ``random_seed`` is neither ``None`` nor an integer in
+                ``0..2**32 - 1``.
         """
         for field_name in ("input_columns", "output_columns", "labels"):
             normalize_columns(getattr(self, field_name), field_name)
+        if self.random_seed is not None and (
+            isinstance(self.random_seed, bool)
+            or not isinstance(self.random_seed, int)
+            or not 0 <= self.random_seed <= 2**32 - 1
+        ):
+            raise ConfigurationError(
+                f"random_seed must be None or an integer in 0..{2**32 - 1}, "
+                f"got {self.random_seed!r}. Use None to disable seeding."
+            )
 
 
 @dataclass
@@ -799,6 +850,7 @@ class TabularTrainerConfig:
         ...             batch_iter_config=BatchIterConfig(
         ...                 batch_size=256,
         ...                 num_shuffle_batches=4,
+        ...                 val_batch_size=512,
         ...             ),
         ...         ),
         ...         checkpoint_config=CheckpointConfig(

@@ -17,7 +17,7 @@ metadataStorage:
   rootPassword: root
 
 objectStorage:
-  endpoint: minio:9091
+  endpoint: objectstore:9091
   secure: false
   region: us-east-1
   bucket: michelangelo
@@ -62,6 +62,12 @@ apiserver:
   # OSS install, which should never guess a real environment).
   pipelineRunDefaults:
     environment: "development"
+  # Declarative pipelines stay off in the sandbox. To try them, set
+  # enabled=true, defaultInterpreter, and one --set-file per release. Escape
+  # each dot in a version:
+  #   --set-file 'apiserver.declarative.releases.core-v1\.4\.2=core-v1.4.2.yaml'
+  declarative:
+    enabled: false
 
 envoy:
   corsOrigins: "http://localhost:[0-9]+"
@@ -81,10 +87,10 @@ tolerations: []
 affinity: {}
 
 # Ray cluster log persistence — enabled for sandbox to wire up the KubeRay
-# History Server. The collector sidecar uses the in-cluster MinIO endpoint
-# (minio:9091) and the chart-managed object-storage-credentials Secret.
-# The collector image is the official quay.io/kuberay/collector release pulled
-# on demand (no local build needed) — see images.kuberayCollector.
+# History Server. The collector sidecar uses the in-cluster object-storage
+# endpoint (objectstore:9091) and the chart-managed object-storage-credentials
+# Secret.
+# The collector image is pulled from GHCR automatically (no local build needed).
 controllermgr:
   metadataStorage:
     enable: true
@@ -116,8 +122,8 @@ controllermgr:
     k8sengine:
       mapper:
         logPersistence:
-          enabled: false
-          # storageEndpoint defaults to objectStorage.endpoint (minio:9091) — no override needed
+          enabled: true
+          # storageEndpoint defaults to objectStorage.endpoint (objectstore:9091) — no override needed
           bucket: ray-history
           pathPrefix: log
           s3DisableSSL: true

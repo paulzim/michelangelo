@@ -1,3 +1,7 @@
+---
+last_verified: 2026-11-18
+---
+
 # Contributing to Michelangelo AI
 
 Michelangelo AI welcomes contributions from the community. This guide is your entry point — it explains what you can contribute, where each part of the codebase lives, and how to get started.
@@ -49,10 +53,12 @@ Understanding which directory owns which subsystem helps you find the right code
 4. **Build from source** — follow [Building from Source](building-michelangelo-ai-from-source.md) to ensure your environment is working
 5. **Set up the sandbox** — `poetry run ma sandbox create` gives you a local Kubernetes cluster with all Michelangelo AI components running. Most integration tests and manual testing use this.
 
+6. **Sign the CLA** — you are prompted to sign the Contributor License Agreement when you open your first PR. See [Contributor License Agreement](pr-process.md#contributor-license-agreement-cla)
+
 ## Finding Work
 
 - Browse [GitHub Issues](https://github.com/michelangelo-ai/michelangelo/issues) filtered by `good first issue` or `help wanted`
-- Issues are tagged by component (e.g., `area/serving`, `area/jobs`, `area/uniflow`) to help you find relevant work
+- Issue titles and descriptions name the component they affect, which helps you find relevant work
 - If you have an idea that isn't tracked yet, open an issue before writing code
 
 ## Making a Contribution

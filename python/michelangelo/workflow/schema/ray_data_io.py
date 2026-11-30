@@ -9,13 +9,38 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from michelangelo.workflow.schema.custom_dataloader import (
+    CustomDataloaderConfig,
+    CustomDataloaderKind,
+)
+from michelangelo.workflow.schema.exceptions import ConfigurationError
+
 __all__ = [
     "BatchIterConfig",
+    "CustomDataloaderConfig",
+    "CustomDataloaderKind",
     "DataloadingConfig",
     "ParquetReadConfig",
     "RayDataContextConfig",
     "WriteConfig",
 ]
+
+
+def _require_positive_int(field_name: str, value: object) -> None:
+    """Raise ``ConfigurationError`` unless ``value`` is a positive integer.
+
+    Args:
+        field_name: Name used in the error message.
+        value: Value to check. ``bool`` is rejected even though it subclasses
+            ``int``.
+
+    Raises:
+        ConfigurationError: If ``value`` is not an ``int`` greater than zero.
+    """
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ConfigurationError(
+            f"{field_name} must be a positive integer, got {value!r}."
+        )
 
 
 @dataclass
@@ -38,15 +63,34 @@ class ParquetReadConfig:
         num_gpus: GPUs to reserve per parallel read worker.
         memory: Heap memory in bytes per read worker.
         concurrency: Maximum number of concurrent Ray read tasks.
-        override_num_blocks: Override the number of output blocks.
+        override_num_blocks: Override the number of output blocks. Applied to
+            every dataset read with this config. Mutually exclusive with
+            ``override_num_blocks_per_dataset``.
+        override_num_blocks_per_dataset: Per-dataset ``override_num_blocks``,
+            keyed by dataset name (e.g. ``"train"``, ``"validation"``). Use
+            this when datasets have different file counts so that a value
+            tuned for one dataset is not applied to the others. A dataset
+            with no entry uses Ray's default. Mutually exclusive with
+            ``override_num_blocks``. Applied by the tabular native-transform
+            task only; the tabular trainer does not apply it (a warning is
+            logged if it is set there).
         shuffle: Set to ``"files"`` to randomly shuffle input file order.
         tensor_column_schema: Column name → ``{"dtype": ..., "shape": ...}``
             for serialised tensor columns.
         arrow_parquet_args: Additional kwargs forwarded to PyArrow's reader.
 
+    Raises:
+        ConfigurationError: If both ``override_num_blocks`` and
+            ``override_num_blocks_per_dataset`` are set, if
+            ``override_num_blocks_per_dataset`` is not a non-empty ``dict`` with
+            ``str`` keys, or if any block count is not a positive integer.
+
     Example:
         ``ParquetReadConfig(num_cpus=2, shuffle="files")`` reserves 2 CPUs
         per read worker and shuffles input file order.
+        ``ParquetReadConfig(override_num_blocks_per_dataset={"train": 64,
+        "validation": 8})`` uses 64 read blocks for ``train`` and 8 for
+        ``validation``.
     """
 
     num_cpus: float | None = None
@@ -54,9 +98,39 @@ class ParquetReadConfig:
     memory: int | None = None
     concurrency: int | None = None
     override_num_blocks: int | None = None
+    override_num_blocks_per_dataset: dict[str, int] | None = None
     shuffle: str | None = None
     tensor_column_schema: dict | None = None
     arrow_parquet_args: dict | None = None
+
+    def __post_init__(self) -> None:
+        """Validate the block-count overrides."""
+        if (
+            self.override_num_blocks is not None
+            and self.override_num_blocks_per_dataset is not None
+        ):
+            raise ConfigurationError(
+                "Set at most one of 'override_num_blocks' and "
+                "'override_num_blocks_per_dataset'."
+            )
+        if self.override_num_blocks is not None:
+            _require_positive_int("override_num_blocks", self.override_num_blocks)
+        per_dataset = self.override_num_blocks_per_dataset
+        if per_dataset is not None:
+            if not isinstance(per_dataset, dict) or not per_dataset:
+                raise ConfigurationError(
+                    "override_num_blocks_per_dataset must be a non-empty dict "
+                    f"mapping dataset name to block count, got {per_dataset!r}."
+                )
+            for name, value in per_dataset.items():
+                if not isinstance(name, str):
+                    raise ConfigurationError(
+                        "override_num_blocks_per_dataset keys must be dataset "
+                        f"names (str), got {name!r}."
+                    )
+                _require_positive_int(
+                    f"override_num_blocks_per_dataset[{name!r}]", value
+                )
 
 
 @dataclass
@@ -70,15 +144,80 @@ class BatchIterConfig:
         collate_fn: Dotted import path to a collate function. When set,
             the function is resolved at training time via ``get_module_attr``
             and passed as ``collate_fn`` to ``iter_torch_batches``.
+        prefetch_batches: Number of batches Ray Data fetches, formats and
+            collates ahead of the training step on a background thread pool,
+            overlapping data preparation and host-to-device transfer with
+            compute. Forwarded as ``prefetch_batches`` to
+            ``iter_torch_batches`` for both the training and validation
+            iterators. Must be ``>= 0``; ``0`` disables prefetching. Defaults
+            to ``1``, which is the Ray Data default.
+        drop_last: Whether to drop the last incomplete batch of each epoch.
+            Forwarded as ``drop_last`` to the training ``iter_torch_batches``
+            iterator only; the validation iterator is unaffected. When a
+            fractional ``limit_train_batches`` is used, the batch count it is
+            applied to excludes the dropped partial batch; integer limits are
+            unaffected. Has no effect when a custom dataloader is configured.
+            Defaults to ``False`` (keep the partial batch).
+        val_batch_size: Number of samples per validation batch, forwarded as
+            ``batch_size`` to the validation ``iter_torch_batches``. Must be
+            an integer ``>= 1``. ``None`` (the default) uses ``batch_size``
+            for validation as well. Larger values are useful because
+            validation needs no gradient or optimizer memory.
+
+    Raises:
+        ConfigurationError: If ``prefetch_batches`` is not an integer or is
+            negative, if ``drop_last`` is not a bool, or if ``val_batch_size``
+            is neither ``None`` nor an integer ``>= 1``.
 
     Example:
-        >>> BatchIterConfig(batch_size=64, num_shuffle_batches=4)
-        BatchIterConfig(batch_size=64, num_shuffle_batches=4, collate_fn=None)
+        >>> config = BatchIterConfig(batch_size=64, prefetch_batches=4)
+        >>> config.prefetch_batches
+        4
+        >>> BatchIterConfig(batch_size=64, drop_last=True).drop_last
+        True
+        >>> BatchIterConfig(batch_size=64, val_batch_size=256).val_batch_size
+        256
     """
 
     batch_size: int
     num_shuffle_batches: int = 0
     collate_fn: str | None = None
+    # Appended last so positional construction is unaffected.
+    prefetch_batches: int = 1
+    drop_last: bool = False
+    val_batch_size: int | None = None
+
+    def __post_init__(self) -> None:
+        """Validate ``prefetch_batches``, ``drop_last`` and ``val_batch_size``.
+
+        Raises:
+            ConfigurationError: If ``prefetch_batches`` is not an integer
+                ``>= 0``, ``drop_last`` is not a bool, or ``val_batch_size`` is
+                neither ``None`` nor an integer ``>= 1``.
+        """
+        if (
+            isinstance(self.prefetch_batches, bool)
+            or not isinstance(self.prefetch_batches, int)
+            or self.prefetch_batches < 0
+        ):
+            raise ConfigurationError(
+                f"prefetch_batches must be an integer >= 0, got "
+                f"{self.prefetch_batches!r}. Use 0 to disable prefetching."
+            )
+        if not isinstance(self.drop_last, bool):
+            raise ConfigurationError(
+                f"BatchIterConfig.drop_last must be a bool, got {self.drop_last!r}."
+            )
+        if self.val_batch_size is not None and (
+            isinstance(self.val_batch_size, bool)
+            or not isinstance(self.val_batch_size, int)
+            or self.val_batch_size < 1
+        ):
+            raise ConfigurationError(
+                f"val_batch_size must be an integer >= 1 or None, got "
+                f"{self.val_batch_size!r}. Use None to reuse batch_size for "
+                "validation."
+            )
 
 
 @dataclass
@@ -88,6 +227,13 @@ class DataloadingConfig:
     Attributes:
         parquet_read_config: kwargs forwarded to ``ray.data.read_parquet``.
         batch_iter_config: Batch size, shuffle, and collate settings.
+        custom_dataloader_config: A user-owned dataloader factory that replaces
+            the default Ray Data batch iteration. Mutually exclusive with
+            ``parquet_read_config`` and ``batch_iter_config``.
+
+    Raises:
+        ConfigurationError: If ``custom_dataloader_config`` is combined with
+            ``parquet_read_config`` or ``batch_iter_config``.
 
     Example:
         >>> DataloadingConfig(batch_iter_config=BatchIterConfig(batch_size=32))
@@ -96,6 +242,23 @@ class DataloadingConfig:
 
     parquet_read_config: ParquetReadConfig | None = None
     batch_iter_config: BatchIterConfig | None = None
+    custom_dataloader_config: CustomDataloaderConfig | None = None
+
+    def __post_init__(self) -> None:
+        """Reject combinations that a custom dataloader would silently ignore.
+
+        Raises:
+            ConfigurationError: If ``custom_dataloader_config`` is set together
+                with ``parquet_read_config`` or ``batch_iter_config``.
+        """
+        if self.custom_dataloader_config is not None and (
+            self.parquet_read_config is not None or self.batch_iter_config is not None
+        ):
+            raise ConfigurationError(
+                "dataloading_config.custom_dataloader_config cannot be combined "
+                "with parquet_read_config or batch_iter_config; the custom "
+                "dataloader owns reading and batching."
+            )
 
 
 @dataclass
@@ -122,6 +285,21 @@ class RayDataContextConfig:
             operator's actors to finish provisioning before it begins
             scheduling upstream read tasks. ``None`` keeps Ray's default (no
             wait).
+        max_blocks_in_streaming_gen_buffer: Maps to Ray's
+            ``DataContext._max_num_blocks_in_streaming_gen_buffer`` (Ray's
+            default is 2). Ray's resource allocator reserves, per running
+            task, this many average-sized output blocks against the
+            operator's object-store budget, so with large blocks an operator
+            can exhaust its budget well below its configured concurrency.
+            Lowering it (e.g. to ``1``) reduces that reservation and admits
+            more tasks, at the cost of a task blocking sooner once its
+            un-consumed output blocks reach the limit. This is a private Ray
+            attribute: if the installed Ray does not expose it, the setting
+            is ignored and a warning is logged. ``None`` keeps Ray's default.
+
+    Raises:
+        ConfigurationError: If ``max_blocks_in_streaming_gen_buffer`` is set
+            to something other than a positive integer.
 
     Example:
         ``RayDataContextConfig(min_block_size=32 * 1024 * 1024)`` sets a
@@ -134,6 +312,15 @@ class RayDataContextConfig:
     retried_io_errors: list[str] | None = None
     object_store_memory_limit: int | None = None
     wait_for_min_actors_s: int | None = None
+    max_blocks_in_streaming_gen_buffer: int | None = None
+
+    def __post_init__(self) -> None:
+        """Validate ``max_blocks_in_streaming_gen_buffer``."""
+        if self.max_blocks_in_streaming_gen_buffer is not None:
+            _require_positive_int(
+                "max_blocks_in_streaming_gen_buffer",
+                self.max_blocks_in_streaming_gen_buffer,
+            )
 
 
 @dataclass
@@ -150,11 +337,30 @@ class WriteConfig:
         min_rows_per_file: Min rows per output file. Buffers small blocks
             into fewer, larger files, reducing write task overhead and
             storage metadata calls. ``None`` uses Ray's default.
+        concurrency: Maximum number of write tasks Ray runs concurrently.
+            Ray leaves this uncapped by default, so the write stage can claim
+            any CPU the scheduler grants it even though write tasks are often
+            short and mostly waiting on input. Ray bills one CPU per running
+            task, so the surplus can starve upstream operators such as the
+            reader. Size it from the rate at which blocks arrive and the
+            per-task execution time (both reported by ``Dataset.stats()``),
+            not from the number of available CPUs. ``None`` leaves the write
+            stage uncapped.
+
+    Raises:
+        ConfigurationError: If ``concurrency`` is set to something other than
+            a positive integer.
 
     Example:
-        >>> WriteConfig(max_rows_per_file=1_000_000)
-        WriteConfig(max_rows_per_file=1000000, min_rows_per_file=None)
+        >>> WriteConfig(max_rows_per_file=1_000_000, concurrency=4)
+        WriteConfig(max_rows_per_file=1000000, min_rows_per_file=None, concurrency=4)
     """
 
     max_rows_per_file: int | None = None
     min_rows_per_file: int | None = None
+    concurrency: int | None = None
+
+    def __post_init__(self) -> None:
+        """Validate ``concurrency``."""
+        if self.concurrency is not None:
+            _require_positive_int("concurrency", self.concurrency)

@@ -44,6 +44,7 @@ from pytorch_lightning.utilities.deepspeed import (
 )
 from ray.train.torch import TorchTrainer
 
+from michelangelo.lib._internal.errors import UserInputError
 from michelangelo.lib.trainer.torch.pytorch_lightning._private.util import (
     _apply_batch_limit,
     _is_deepspeed_strategy,
@@ -53,6 +54,7 @@ from michelangelo.lib.trainer.torch.pytorch_lightning._private.util import (
 
 if TYPE_CHECKING:
     from michelangelo.lib.trainer.torch.pytorch_lightning.schema import (
+        CustomDataloaderParam,
         ExperimentStore,
         IncrementalTrainingSpec,
         TrainingObserver,
@@ -60,6 +62,8 @@ if TYPE_CHECKING:
     )
 
 _logger = logging.getLogger(__name__)
+# Upper bound Lightning's seed_everything accepts; larger values are replaced by 0.
+_MAX_RANDOM_SEED = 2**32 - 1
 CHECKPOINT_NAME = ray.train.lightning.RayTrainReportCallback.CHECKPOINT_NAME
 CHECKPOINT_PATH_KEY = "checkpoint_path"
 # Filename Ray Train V2 uses for its on-disk checkpoint manager state, written
@@ -86,15 +90,33 @@ class LightningTrainerParam:
         create_model_fn: Factory returning a ``pytorch_lightning.LightningModule``.
             Invoked on each worker with ``**create_model_fn_kwargs``.
         create_model_fn_kwargs: Keyword arguments passed to ``create_model_fn``.
-        train_data: Training Ray Dataset.
-        val_data: Validation Ray Dataset.
+        train_data: Training Ray Dataset. May be ``None`` only when
+            ``custom_dataloader`` is file-backed.
+        val_data: Validation Ray Dataset. May be ``None`` only when
+            ``custom_dataloader`` is file-backed.
         batch_size: Per-worker training batch size.
+        val_batch_size: Per-worker validation batch size. ``None`` (the default)
+            reuses ``batch_size``. Must be ``>= 1`` when set. Applies to the Ray Data
+            validation iterator only; a ``custom_dataloader`` owns its own batch
+            sizes and does not receive it.
         num_shuffle_batches: Number of batches kept in the Ray Data local shuffle
             buffer. ``0`` disables shuffling.
+        prefetch_batches: Number of batches Ray Data fetches, formats and
+            collates ahead of the training step in ``iter_torch_batches``
+            (applied to both the training and validation iterators). ``0``
+            disables prefetching; the default ``1`` is the Ray Data default.
+        upload_async: When ``True``, the data-parallel epoch-end checkpoint is
+            uploaded in the background by Ray Train rather than blocking
+            training. Requires a Ray version that provides
+            ``ray.train.CheckpointUploadMode``; on older Ray a warning is
+            logged and the synchronous default is used. Ignored by the
+            per-node (model-parallel) reporting callback. Defaults to ``False``.
         num_epochs: Deprecated; prefer ``lightning_trainer_kwargs={"max_epochs": N}``.
         data_collate_fn: Optional custom collate function passed to
             ``Dataset.iter_torch_batches``; defaults to Ray Data's column-tensor
-            output.
+            output. See ``pinned_literal_eval_data_collate_function`` in
+            ``michelangelo.lib.trainer.torch.data_collate_functions`` for a variant
+            that returns tensors in pinned memory.
         lightning_trainer_kwargs: Extra keyword arguments forwarded to
             ``pytorch_lightning.Trainer(...)``. ``limit_train_batches`` and
             ``limit_val_batches`` are also applied to the matching Ray Dataset, and
@@ -135,12 +157,44 @@ class LightningTrainerParam:
             Ignored when no profiler is configured or when the profiler config
             sets ``upload_profiler_results: False``. Exceptions raised by the sink are
             logged and swallowed. Must be picklable (serialized to workers).
+        custom_dataloader: Optional :class:`~schema.CustomDataloaderParam`
+            replacing the default Ray Data dataloaders with a user factory.
+            ``batch_size``, ``num_shuffle_batches``, ``data_collate_fn`` and the
+            Ray Dataset capping done for ``limit_*_batches`` are not applied to
+            custom loaders. The profiler's row-count validation is skipped
+            because the dataset size is unknown. Defaults to ``None`` (use the
+            Ray Data shards).
+        drop_last: Whether to drop the last incomplete batch of each epoch in the
+            training ``iter_torch_batches`` iterator. The validation iterator is
+            unaffected. A fractional ``limit_train_batches`` is resolved against
+            the count of full batches when set. Not applied to a
+            ``custom_dataloader``, which owns its own batching. Defaults to
+            ``False``.
+        random_seed: Optional integer seed in ``0..2**32 - 1`` (the range
+            Lightning accepts). When set, every Ray Train worker calls
+            ``pytorch_lightning.seed_everything(random_seed, workers=True)`` at
+            the start of its training loop, before the dataloaders and the
+            model are created, so weight initialisation and dropout are seeded.
+            ``workers=True`` also makes a ``custom_dataloader`` that uses torch
+            ``DataLoader`` workers seed them; Ray Data batches are unaffected.
+            Every rank uses the same value; DDP then broadcasts the parameters
+            from rank 0, and dropout masks are the same on every worker. It does
+            not by itself make a run bit-reproducible (shuffle order and
+            non-deterministic CUDA kernels are not controlled). Defaults to
+            ``None`` (no seeding, behaviour unchanged).
+
+    Raises:
+        ValueError: At construction, if ``prefetch_batches`` is not an integer
+            ``>= 0``, ``upload_async`` is not a ``bool``, or ``random_seed`` is
+            neither ``None`` nor an integer in ``0..2**32 - 1``.
+        UserInputError: At construction, if ``train_data`` or ``val_data`` is
+            ``None`` without a file-backed ``custom_dataloader``.
     """
 
     create_model_fn: Callable
     create_model_fn_kwargs: dict
-    train_data: ray.data.Dataset
-    val_data: ray.data.Dataset
+    train_data: ray.data.Dataset | None
+    val_data: ray.data.Dataset | None
     batch_size: int = 8
     num_shuffle_batches: int = (
         10  # By default we reserve 10 batches in ray data shuffle buffer.
@@ -155,9 +209,64 @@ class LightningTrainerParam:
     training_observer: TrainingObserver | None = None
     experiment_store: ExperimentStore | None = None
     profiler_sink: Callable | None = None
+    custom_dataloader: CustomDataloaderParam | None = None
+    # prefetch_batches, upload_async, drop_last, val_batch_size and random_seed
+    # are appended last so positional construction is unaffected.
+    prefetch_batches: int = 1  # Ray Data default; 0 disables prefetching.
+    upload_async: bool = False
+    drop_last: bool = False
+    val_batch_size: int | None = None  # Defaults to batch_size when unset.
+    random_seed: int | None = None
 
     def __post_init__(self):
-        """Apply default ``num_epochs`` and warn on the deprecated field usage."""
+        """Validate new options, apply default ``num_epochs``, warn on deprecated fields.
+
+        Raises:
+            UserInputError: If ``train_data`` or ``val_data`` is missing and
+                ``custom_dataloader`` is not file-backed.
+            ValueError: If ``prefetch_batches`` is not an integer ``>= 0``,
+                ``upload_async`` is not a bool, ``val_batch_size`` is neither
+                ``None`` nor an integer ``>= 1``, or ``random_seed`` is neither
+                ``None`` nor an integer in ``0..2**32 - 1``.
+        """
+        if (
+            isinstance(self.prefetch_batches, bool)
+            or not isinstance(self.prefetch_batches, int)
+            or self.prefetch_batches < 0
+        ):
+            raise ValueError(
+                f"prefetch_batches must be an integer >= 0, got "
+                f"{self.prefetch_batches!r}. Use 0 to disable prefetching."
+            )
+        if not isinstance(self.upload_async, bool):
+            raise ValueError(f"upload_async must be a bool, got {self.upload_async!r}.")
+        if self.val_batch_size is not None and (
+            isinstance(self.val_batch_size, bool)
+            or not isinstance(self.val_batch_size, int)
+            or self.val_batch_size < 1
+        ):
+            raise ValueError(
+                f"val_batch_size must be an integer >= 1 or None, got "
+                f"{self.val_batch_size!r}. Use None to reuse batch_size for "
+                "validation."
+            )
+        if self.random_seed is not None and (
+            isinstance(self.random_seed, bool)
+            or not isinstance(self.random_seed, int)
+            or not 0 <= self.random_seed <= _MAX_RANDOM_SEED
+        ):
+            raise ValueError(
+                f"random_seed must be None or an integer in 0..{_MAX_RANDOM_SEED}, "
+                f"got {self.random_seed!r}. Use None to disable seeding."
+            )
+        file_backed = (
+            self.custom_dataloader is not None and self.custom_dataloader.file_backed
+        )
+        if not file_backed and (self.train_data is None or self.val_data is None):
+            raise UserInputError(
+                "train_data and val_data are required unless custom_dataloader "
+                "is file-backed (CustomDataloaderParam(file_backed=True))."
+            )
         if self.num_epochs is _UNSET:
             self.num_epochs = 1
         else:
@@ -203,17 +312,21 @@ class LightningTrainer(TorchTrainer):
         num_workers = scaling_config.num_workers if scaling_config is not None else 1
         trainer_kwargs = train_loop_config.get("lightning_trainer_kwargs") or {}
         unlimited_train_data, unlimited_val_data = train_data, val_data
+        # Custom loaders own their data pipeline, so there is no Ray Dataset to cap.
+        custom_dataloader = trainer_param.custom_dataloader
+        cap_datasets = custom_dataloader is None
         train_data, train_limit = _apply_batch_limit(
             train_data,
-            trainer_kwargs.get("limit_train_batches"),
+            trainer_kwargs.get("limit_train_batches") if cap_datasets else None,
             trainer_param.batch_size,
             num_workers,
             "train",
+            drop_last=trainer_param.drop_last,
         )
         val_data, val_limit = _apply_batch_limit(
             val_data,
-            trainer_kwargs.get("limit_val_batches"),
-            trainer_param.batch_size,
+            trainer_kwargs.get("limit_val_batches") if cap_datasets else None,
+            trainer_param.val_batch_size or trainer_param.batch_size,
             num_workers,
             "val",
         )
@@ -237,7 +350,12 @@ class LightningTrainer(TorchTrainer):
         profiler_config = (train_loop_config.get("lightning_trainer_kwargs") or {}).get(
             "profiler"
         )
-        if profiler_config is not None:
+        if profiler_config is not None and custom_dataloader is not None:
+            _logger.info(
+                "Skipping profiler row-count validation: the dataset size is "
+                "unknown with a custom dataloader."
+            )
+        elif profiler_config is not None:
             try:
                 train_loop_config["train_dataset_num_rows"] = (
                     trainer_param.train_data.count()
@@ -280,12 +398,22 @@ class LightningTrainer(TorchTrainer):
         if resume_checkpoint_path is not None:
             train_loop_config["resume_checkpoint_path"] = resume_checkpoint_path
 
+        # Pop custom_dataloader for the same asdict()-recursion reason; the
+        # factory is re-injected so it reaches the workers via Ray serialization.
+        train_loop_config.pop("custom_dataloader", None)
+        datasets = {"train": train_data, "val": val_data}
+        if custom_dataloader is not None:
+            train_loop_config["custom_dataloader"] = custom_dataloader
+            if custom_dataloader.file_backed:
+                # Nothing for Ray Train to shard; the factory reads files directly.
+                datasets = {}
+
         super().__init__(
             train_loop_per_worker=_train_loop_per_worker,
             train_loop_config=train_loop_config,
             scaling_config=scaling_config,
             run_config=run_config,
-            datasets={"train": train_data, "val": val_data},
+            datasets=datasets,
         )
 
     def train(

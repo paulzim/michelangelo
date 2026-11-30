@@ -46,7 +46,10 @@ from michelangelo.lib.trainer.torch.pytorch_lightning._private.callbacks import 
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from michelangelo.lib.trainer.torch.pytorch_lightning.schema import (
+        CustomDataloaderParam,
         TrainingObserver,
     )
 
@@ -549,6 +552,7 @@ def _resolve_callbacks(
     per_node_callback_kwargs: dict[str, Any] | None = None,
     strategy: Strategy | None = None,
     training_observer: TrainingObserver | None = None,
+    upload_async: bool = False,
 ) -> tuple[list[Callback], bool]:
     """Build callback list for the Lightning Trainer.
 
@@ -564,6 +568,9 @@ def _resolve_callbacks(
         strategy: The resolved strategy; DeepSpeed, FSDP and FSDP2 strategies select
             per-node reporting.
         training_observer: Optional observer passed to the Ray report callback.
+        upload_async: Whether the data-parallel reporting callback should upload
+            epoch-end checkpoints asynchronously. Ignored (with a warning) when the
+            per-node reporting callback is used.
 
     Returns:
         A tuple of the resolved callback list and whether it contains a
@@ -639,6 +646,11 @@ def _resolve_callbacks(
         or _is_model_parallel_strategy(strategy)
     )
     if _use_per_node:
+        if upload_async:
+            _logger.warning(
+                "upload_async=True is ignored with per-node (model-parallel) "
+                "checkpoint reporting; checkpoints are uploaded synchronously."
+            )
         per_node_callback_kwargs = per_node_callback_kwargs or {}
         resolved_callbacks.append(
             RayTrainReportPerNodeCallback(
@@ -647,7 +659,9 @@ def _resolve_callbacks(
         )
     else:
         resolved_callbacks.append(
-            RayTrainReportCallback(training_observer=training_observer)
+            RayTrainReportCallback(
+                training_observer=training_observer, upload_async=upload_async
+            )
         )
 
     return resolved_callbacks, has_model_checkpoint
@@ -659,13 +673,16 @@ def _apply_batch_limit(
     batch_size: int,
     num_workers: int,
     split: Literal["train", "val"],
+    drop_last: bool = False,
 ) -> tuple[ray.data.Dataset, int | float | None]:
     """Bound a split's Ray Dataset to the rows a Lightning batch limit can consume.
 
     Lightning's ``limit_{train,val}_batches`` only stops its own loop; without
     this, the Ray Dataset behind the loader is still read in full. An integer
     limit ``N`` therefore caps the dataset at ``N * batch_size * num_workers`` rows
-    (Ray Train splits the rows evenly, so each worker sees ``N * batch_size``).
+    (Ray Train splits the rows evenly, so each worker sees ``N * batch_size``),
+    where ``batch_size`` is the split's own batch size: ``val_batch_size`` for the
+    validation split, falling back to the training ``batch_size`` when unset.
     ``accumulate_grad_batches`` does not enter the math: Lightning counts
     dataloader batches, not optimizer steps.
 
@@ -676,6 +693,14 @@ def _apply_batch_limit(
     which is cheap for Parquet-backed datasets but executes the dataset's lazy
     plan once for other lineages; an integer limit never needs the count. ``None``,
     ``0`` and ``1.0`` leave the dataset untouched.
+
+    ``drop_last`` (the training loader's setting; pass ``False`` for the
+    validation split) changes only how a fraction is resolved. An integer limit ``N``
+    keeps ``N * batch_size`` rows per worker, which is exactly ``N`` full batches,
+    so the cap is the same with or without ``drop_last``. A fraction is applied to
+    the number of batches a worker yields, which excludes a trailing partial batch
+    when ``drop_last`` is set (``floor`` instead of ``ceil`` of rows over
+    ``batch_size``).
 
     Note:
         The cap is ``Dataset.limit``: the split keeps the first rows its plan
@@ -695,9 +720,12 @@ def _apply_batch_limit(
         limit: The ``limit_*_batches`` value: ``None``, an int number of batches
             (any ``numbers.Integral``, such as a NumPy integer), or a float
             fraction in ``[0.0, 1.0]``.
-        batch_size: Per-worker batch size.
+        batch_size: Per-worker batch size of the split (``val_batch_size`` for
+            validation, falling back to ``batch_size``).
         num_workers: Number of Ray Train workers the dataset is split across.
         split: The split being limited, used in log and error messages.
+        drop_last: Whether the loader drops the last incomplete batch, which
+            excludes it from the batch count a fraction is applied to.
 
     Returns:
         A tuple of the (possibly limited) dataset and the limit to hand to
@@ -745,7 +773,10 @@ def _apply_batch_limit(
             time.perf_counter() - count_start,
         )
         rows_per_worker = total_rows // num_workers
-        batches_per_worker = math.ceil(rows_per_worker / batch_size)
+        if drop_last:
+            batches_per_worker = rows_per_worker // batch_size
+        else:
+            batches_per_worker = math.ceil(rows_per_worker / batch_size)
         limit_batches = int(batches_per_worker * limit)
         if limit_batches == 0:
             raise UserInputError(
@@ -813,6 +844,50 @@ def _maybe_track_experiment(train_loop_config: dict, rank: int) -> None:
         _logger.warning("experiment_store.track failed", exc_info=True)
 
 
+def _build_custom_dataloaders(
+    custom_dataloader: CustomDataloaderParam,
+) -> tuple[Iterable[Any], Iterable[Any]]:
+    """Build the train and validation dataloaders from a custom factory.
+
+    The factory is called once per stage. In Ray-backed mode each call also gets
+    the worker's Ray Data shard for that stage as ``ds``; in file-backed mode
+    ``ds`` is omitted and no dataset shard is looked up.
+
+    Args:
+        custom_dataloader: The custom dataloader settings from the train loop
+            config.
+
+    Returns:
+        A ``(train_dataloader, val_dataloader)`` tuple.
+
+    Raises:
+        UserInputError: If the factory returns ``None`` for a stage.
+    """
+    stages = (
+        ("train", "train", custom_dataloader.train_dataset_path),
+        ("validation", "val", custom_dataloader.validation_dataset_path),
+    )
+    loaders = []
+    for stage, shard_key, dataset_path in stages:
+        stage_kwargs: dict[str, Any] = {}
+        if not custom_dataloader.file_backed:
+            stage_kwargs["ds"] = ray.train.get_dataset_shard(shard_key)
+        loader = custom_dataloader.factory(
+            stage=stage,
+            dataset_path=dataset_path,
+            read_kwargs=custom_dataloader.read_kwargs,
+            **stage_kwargs,
+            **custom_dataloader.factory_kwargs,
+        )
+        if loader is None:
+            raise UserInputError(
+                f"The custom dataloader factory returned None for stage {stage!r}; "
+                "it must return an iterable of batches."
+            )
+        loaders.append(loader)
+    return loaders[0], loaders[1]
+
+
 # Training loop.
 def _train_loop_per_worker(train_loop_config):
     """Execute one Lightning training run on a single Ray Train worker.
@@ -822,6 +897,12 @@ def _train_loop_per_worker(train_loop_config):
     the Lightning Trainer, handles checkpoint restoration from a previous run,
     and calls trainer.fit.
     """
+    # Seed before any dataloader or model is created so weight init, dropout
+    # and dataloader-worker RNGs all see the seed.
+    random_seed = train_loop_config.get("random_seed")
+    if random_seed is not None:
+        pl.seed_everything(random_seed, workers=True)
+
     if torch.cuda.is_available():
         _logger.info(
             "CUDA is available with torch, training on GPU with CUDA version: %s",
@@ -838,10 +919,13 @@ def _train_loop_per_worker(train_loop_config):
 
     # Read configurations.
     batch_size = train_loop_config["batch_size"]
+    val_batch_size = train_loop_config.get("val_batch_size") or batch_size
     # num_epochs is kept here because callers can use LightningTrainer directly without
     # setting lightning_trainer_kwargs["max_epochs"]; we apply this as a default below.
     num_epochs = train_loop_config["num_epochs"]
     num_shuffle_batches = train_loop_config["num_shuffle_batches"]
+    prefetch_batches = train_loop_config.get("prefetch_batches", 1)
+    drop_last = train_loop_config.get("drop_last", False)
 
     create_model_fn = train_loop_config["create_model_fn"]
     create_model_fn_kwargs = train_loop_config["create_model_fn_kwargs"]
@@ -849,23 +933,31 @@ def _train_loop_per_worker(train_loop_config):
     # https://docs.ray.io/en/latest/data/api/doc/ray.data.DataIterator.iter_torch_batches.html#ray.data.DataIterator.iter_torch_batches
     collate_fn_to_torch = train_loop_config["data_collate_fn"]
 
-    # Fetch dataset.
-    train_dataset_shard = ray.train.get_dataset_shard("train")
-    val_dataset_shard = ray.train.get_dataset_shard("val")
+    custom_dataloader = train_loop_config.get("custom_dataloader")
+    if custom_dataloader is not None:
+        train_dataloader, val_dataloader = _build_custom_dataloaders(custom_dataloader)
+    else:
+        # Fetch dataset.
+        train_dataset_shard = ray.train.get_dataset_shard("train")
+        val_dataset_shard = ray.train.get_dataset_shard("val")
 
-    # Create data loader.
-    # We need to adjust 'local_shuffle_buffer_size' in Ray Data.
-    train_dataloader = train_dataset_shard.iter_torch_batches(
-        batch_size=batch_size,
-        collate_fn=collate_fn_to_torch,
-        local_shuffle_buffer_size=None
-        if num_shuffle_batches == 0
-        else num_shuffle_batches * batch_size,
-    )
-    val_dataloader = val_dataset_shard.iter_torch_batches(
-        batch_size=batch_size,
-        collate_fn=collate_fn_to_torch,
-    )
+        # Create data loader.
+        # We need to adjust 'local_shuffle_buffer_size' in Ray Data. drop_last
+        # applies to the training loader only; validation keeps every row.
+        train_dataloader = train_dataset_shard.iter_torch_batches(
+            batch_size=batch_size,
+            collate_fn=collate_fn_to_torch,
+            prefetch_batches=prefetch_batches,
+            drop_last=drop_last,
+            local_shuffle_buffer_size=None
+            if num_shuffle_batches == 0
+            else num_shuffle_batches * batch_size,
+        )
+        val_dataloader = val_dataset_shard.iter_torch_batches(
+            batch_size=val_batch_size,
+            collate_fn=collate_fn_to_torch,
+            prefetch_batches=prefetch_batches,
+        )
 
     model = create_model_fn(**create_model_fn_kwargs)
 
@@ -935,6 +1027,7 @@ def _train_loop_per_worker(train_loop_config):
         trainer_kwargs.pop(CALLBACK_REPORT_PER_NODE, None),
         strategy,
         training_observer=train_loop_config.get("training_observer"),
+        upload_async=bool(train_loop_config.get("upload_async", False)),
     )
     profiler, profiler_logs_path, upload_profiler_results = _resolve_profiler(
         trainer_kwargs.pop("profiler", None),

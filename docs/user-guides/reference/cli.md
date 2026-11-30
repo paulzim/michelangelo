@@ -159,6 +159,9 @@ ma pipeline apply --file="./pipelines/" --recursive
 
 # Validate a change on the server without saving it
 ma pipeline apply --file="./examples/bert_cola/pipeline.yaml" --dry-run
+
+# Print the explain plan of a declarative pipeline as JSON, without saving it
+ma pipeline apply --file="./examples/declarative/pipelines/training.yaml" --dry-run -o json
 ```
 
 #### Arguments
@@ -167,6 +170,7 @@ ma pipeline apply --file="./examples/bert_cola/pipeline.yaml" --dry-run
 - `--root` / `-r` — external workspace root. When set, it is prepended to `--file`.
 - `--recursive` / `-R` — when `--file` is a directory, walk it recursively and apply every `.yaml` file whose `kind` matches `<RESOURCE_TYPE>`. Other files are skipped with a message, and an error in one file doesn't stop the walk. If any file fails, the command reports the failed files at the end and exits with an error.
 - `--dry-run` — server-side dry run: the server validates the request and rolls it back, so nothing is saved
+- `--output` / `-o` — `pipeline apply` only: `table` (default) or `json`. A dry run of a declarative pipeline prints the explain plan. Other responses print the pipeline as text, or as JSON with `json`. For declarative pipelines, see the [declarative pipeline guide](https://github.com/michelangelo-ai/michelangelo/tree/main/python/examples/declarative).
 
 ### DELETE - Remove a resource
 
@@ -528,13 +532,14 @@ The `ma sandbox` commands manage a local K3d development environment. For prereq
 |---------|-------------|
 | `ma sandbox create` | Create a K3d cluster with all Michelangelo AI services |
 | `ma sandbox create --workflow temporal` | Create with Temporal instead of Cadence |
+| `ma sandbox create --object-store minio` | Create with MinIO (deprecated) instead of the default SeaweedFS |
 | `ma sandbox create --exclude ui` | Create without specific services |
 | `ma sandbox create --create-compute-cluster` | Create with a Ray compute cluster |
 | `ma sandbox create --compute-cluster-name <name>` | Name the compute cluster created by `--create-compute-cluster` (default: `michelangelo-compute-0`) |
 | `ma sandbox create --wait-timeout <seconds>` | Seconds to wait for pods to become ready (default: 600) |
 | `ma sandbox create --include-experimental <service>` | Also deploy experimental services (currently `mlflow`) |
 | `ma sandbox create --set KEY=VALUE` | Pass a value through to `helm upgrade`/`helm install`. Repeatable. |
-| `ma sandbox sync` | Redeploy services into an existing cluster, skipping cluster creation and image import. Falls back to a full `create` if the cluster doesn't exist. Accepts `--exclude`, `--workflow`, `--wait-timeout`, `--include-experimental`, and `--set`. |
+| `ma sandbox sync` | Redeploy services into an existing cluster, skipping cluster creation and image import. Falls back to a full `create` if the cluster doesn't exist. Accepts `--exclude`, `--workflow`, `--object-store`, `--wait-timeout`, `--include-experimental`, and `--set`. An existing cluster keeps its object-store backend; `--object-store` must match it. |
 | `ma sandbox delete` | Tear down the cluster and all resources |
 | `ma sandbox delete --compute-cluster-name <name>` | Name of the compute cluster to delete along with the sandbox, if it exists (default: `michelangelo-compute-0`). Use it when you passed a custom name to `create --compute-cluster-name`. |
 | `ma sandbox start` | Start a stopped cluster |
@@ -542,7 +547,6 @@ The `ma sandbox` commands manage a local K3d development environment. For prereq
 | `ma sandbox demo pipeline` | Create demo pipeline resources |
 | `ma sandbox demo inference` | Create demo inference server resources |
 | `ma sandbox demo inference-multicluster` | Create a multi-cluster inference server demo |
-| `ma sandbox demo kueue [--compute-cluster-name <name>]` | Install Kueue on a registered compute cluster, create the demo ClusterQueue and LocalQueue, and set the cluster's `scheduler_type`. Defaults to the sandbox cluster itself (`michelangelo-sandbox`). See the [Kueue scheduler backend guide](../../operator-guides/jobs/kueue-scheduler-backend.md). |
 | `ma sandbox snapshot create` | Save all Michelangelo AI resources (CRDs) in the cluster to disk |
 | `ma sandbox snapshot restore <timestamp>` | Restore a snapshot into the cluster. `<timestamp>` is required: the bare timestamp (e.g. `20260807-170000`) or the full path printed by `snapshot create`. |
 
@@ -652,6 +656,8 @@ Custom gRPC metadata headers are placed under the `[metadata]` section.
 - `rpc-caller` - Identifies the calling client (example: `grpcurl`)
 - `rpc-service` - Target service name (example: `ma-apiserver`)
 - `rpc-encoding` - Protocol encoding format (example: `proto`)
+
+In addition to these, `ma` always sends `x-client-name: ma` so the API server can identify requests from the CLI. This header isn't configurable: an `x-client-name` entry under `[metadata]` is ignored.
 
 #### Custom plugins
 

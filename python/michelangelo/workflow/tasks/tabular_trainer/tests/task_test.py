@@ -375,6 +375,97 @@ class TestTrainTabularLightning(TestCase):
                 )
         self.assertEqual(mp.call_args.kwargs.get("batch_size"), 16)
 
+    def _run_and_get_param_kwargs(self, config) -> dict:
+        """Run ``train_tabular`` with mocked trainer plumbing; return param kwargs."""
+        with (
+            patch(
+                f"{_TRAINER_TASK}.get_module_attr",
+                return_value=lambda **kw: Mock(),
+            ),
+            patch(f"{_TRAINER_TASK}.ModelVariable"),
+            patch(f"{_TRAINER_TASK}.LightningTrainerParam") as mp,
+            patch(f"{_TRAINER_TASK}.LightningTrainerWithStateDict") as mt,
+        ):
+            mt.return_value.train.return_value = None
+            mt.return_value.update_model_state_dict.return_value = None
+            train_tabular(config, mock_train_dataset(), mock_validation_dataset())
+        return mp.call_args.kwargs
+
+    def test_prefetch_and_upload_async_defaults_preserve_behavior(self):
+        """Without opt-in, prefetch_batches=1 and upload_async=False are passed."""
+        kwargs = self._run_and_get_param_kwargs(make_tabular_config())
+        self.assertEqual(kwargs["prefetch_batches"], 1)
+        self.assertFalse(kwargs["upload_async"])
+
+    def test_batch_iter_config_prefetch_batches_forwarded(self):
+        """BatchIterConfig.prefetch_batches reaches LightningTrainerParam."""
+        config = make_tabular_config(
+            dataloading_config=DataloadingConfig(
+                batch_iter_config=BatchIterConfig(batch_size=16, prefetch_batches=8)
+            ),
+        )
+        kwargs = self._run_and_get_param_kwargs(config)
+        self.assertEqual(kwargs["prefetch_batches"], 8)
+
+    def test_random_seed_defaults_to_none(self):
+        """Without opt-in, no seed reaches LightningTrainerParam."""
+        kwargs = self._run_and_get_param_kwargs(make_tabular_config())
+        self.assertIsNone(kwargs["random_seed"])
+
+    def test_random_seed_forwarded(self):
+        """LightningTrainerConfig.random_seed reaches LightningTrainerParam."""
+        kwargs = self._run_and_get_param_kwargs(make_tabular_config(random_seed=1234))
+        self.assertEqual(kwargs["random_seed"], 1234)
+
+    def test_checkpoint_upload_async_forwarded(self):
+        """CheckpointConfig.upload_async reaches LightningTrainerParam."""
+        config = make_tabular_config(
+            checkpoint_config=CheckpointConfig(upload_async=True)
+        )
+        kwargs = self._run_and_get_param_kwargs(config)
+        self.assertTrue(kwargs["upload_async"])
+
+    def test_drop_last_defaults_to_false_without_batch_iter_config(self):
+        """Without a BatchIterConfig the partial batch is kept."""
+        kwargs = self._run_and_get_param_kwargs(make_tabular_config())
+        self.assertIs(kwargs["drop_last"], False)
+
+    def test_batch_iter_config_drop_last_is_forwarded(self):
+        """BatchIterConfig.drop_last reaches LightningTrainerParam."""
+        config = make_tabular_config(
+            dataloading_config=DataloadingConfig(
+                batch_iter_config=BatchIterConfig(batch_size=16, drop_last=True)
+            ),
+        )
+        kwargs = self._run_and_get_param_kwargs(config)
+        self.assertIs(kwargs["drop_last"], True)
+
+    def test_val_batch_size_forwarded_from_batch_iter_config(self):
+        """BatchIterConfig.val_batch_size reaches LightningTrainerParam."""
+        config = make_tabular_config(
+            dataloading_config=DataloadingConfig(
+                batch_iter_config=BatchIterConfig(batch_size=16, val_batch_size=64)
+            ),
+        )
+        kwargs = self._run_and_get_param_kwargs(config)
+        self.assertEqual(kwargs["batch_size"], 16)
+        self.assertEqual(kwargs["val_batch_size"], 64)
+
+    def test_val_batch_size_none_without_batch_iter_config(self):
+        """Without a BatchIterConfig, validation reuses the training batch size."""
+        kwargs = self._run_and_get_param_kwargs(make_tabular_config())
+        self.assertIsNone(kwargs["val_batch_size"])
+
+    def test_val_batch_size_none_when_unset_in_batch_iter_config(self):
+        """An unset BatchIterConfig.val_batch_size is forwarded as None."""
+        config = make_tabular_config(
+            dataloading_config=DataloadingConfig(
+                batch_iter_config=BatchIterConfig(batch_size=16)
+            ),
+        )
+        kwargs = self._run_and_get_param_kwargs(config)
+        self.assertIsNone(kwargs["val_batch_size"])
+
     def test_comet_tracker_sets_logger_kwargs(self):
         """CometConfig resolves to the build_comet_logger dotted path + kwargs."""
         config = make_tabular_config(

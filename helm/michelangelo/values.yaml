@@ -47,13 +47,17 @@ metadataStorage:
 # -----------------------------------------------------------------------------
 objectStorage:
   # REQUIRED. S3-compatible endpoint.
-  # Examples: "s3.amazonaws.com", "storage.googleapis.com", "minio:9000"
+  # Examples: "s3.amazonaws.com", "storage.googleapis.com", "minio:9000",
+  # or a self-hosted SeaweedFS S3 gateway (default port 8333), e.g.
+  # "<seaweedfs-s3-service>.<namespace>.svc.cluster.local:8333" (the Service
+  # name comes from your SeaweedFS release; check `kubectl get svc`).
   endpoint: ""
 
-  # TLS. Set false only for in-cluster MinIO without TLS termination.
+  # TLS. Set false only for an in-cluster object store without TLS termination
+  # (e.g. a self-hosted MinIO or SeaweedFS instance).
   secure: true
 
-  # AWS region. Used by S3, GCS HMAC, and MinIO. The chart sets AWS_REGION
+  # AWS region. Used by S3, GCS HMAC, MinIO, and SeaweedFS. The chart sets AWS_REGION
   # in every service that talks to object storage.
   region: us-east-1
 
@@ -73,6 +77,37 @@ objectStorage:
   # The chart-managed Secret is annotated `helm.sh/resource-policy: keep`
   # so `helm upgrade` does not overwrite credentials injected externally.
   existingSecret: ""
+
+# -----------------------------------------------------------------------------
+# Google Cloud Storage — optional native gs:// support for the worker and
+# controller manager. Independent of `objectStorage`, which remains the
+# S3-compatible store for artifacts, models, and logs.
+# -----------------------------------------------------------------------------
+gcsStorage:
+  # Render GCS client configuration. With GKE workload identity,
+  # `enabled: true` alone is enough once workload identity is set up:
+  # annotate the Kubernetes ServiceAccount (`serviceAccount.annotations`,
+  # `iam.gke.io/gcp-service-account`) and grant the Google service account
+  # a storage role via an IAM binding. Credentials then resolve via
+  # Application Default Credentials and no keys are stored in the cluster.
+  enabled: false
+
+  # Optional. Name of a pre-existing Secret with a `credentials.json` key
+  # holding a GCP service account JSON key, mounted read-only at
+  # /etc/gcs/credentials.json (only that key is projected). Leave empty to
+  # use Application Default Credentials (recommended). Ignored while
+  # `enabled: false`. Cannot be combined with `anonymous: true`.
+  # Create the Secret before installing:
+  #   kubectl create secret generic <name> --from-file=credentials.json=<path>
+  existingSecret: ""
+
+  # Optional. Custom storage endpoint (private Google access or an emulator).
+  # Must start with `https://` unless `anonymous: true`; plain-http endpoints
+  # are for emulators only and require `anonymous: true`.
+  endpoint: ""
+
+  # Optional. Disable authentication. Public buckets and emulators only.
+  anonymous: false
 
 # -----------------------------------------------------------------------------
 # Workflow engine — Cadence or Temporal. Required by worker and apiserver.
@@ -156,12 +191,126 @@ apiserver:
   crdSync:
     enableUpdate: true
 
+  # ---------------------------------------------------------------------------
+  # Authentication + authorization for the Michelangelo API.
+  # ---------------------------------------------------------------------------
+  auth:
+    # "dummy" (default) allows every request, exactly as before.
+    # "k8s-rbac" authenticates bearer tokens (OIDC and/or Kubernetes
+    # ServiceAccount TokenReview) and authorizes each request through
+    # Kubernetes RBAC via SubjectAccessReview, so access is granted with
+    # ordinary RoleBindings on the Michelangelo resources (see the
+    # michelangelo-viewer / michelangelo-editor ClusterRoles the chart
+    # ships in this mode, and docs/operator-guides/setup/authentication.md).
+    mode: dummy
+
+    # OIDC ID-token verification for human callers. Enabled by setting
+    # issuerUrl. Requires at least one audience.
+    oidc:
+      # OIDC issuer URL; discovery uses <issuerUrl>/.well-known/openid-configuration.
+      # The apiserver fails startup if the issuer is unreachable.
+      issuerUrl: ""
+      # Accepted values of the token's `aud` claim (any-of). List several
+      # when the UI and the CLI use different client IDs.
+      audiences: []
+      # Claim used as the username RBAC sees (SubjectAccessReview user).
+      # Defaulting to "email" means the apiserver requires the token's
+      # email_verified claim to be true (see allowUnverifiedEmail below);
+      # use "sub" instead for an opaque-but-stable, IdP-assigned identity
+      # that doesn't depend on that claim.
+      usernameClaim: email
+      # Prepended to the username claim's value. Leave empty only if the
+      # claim can never produce a "system:"-prefixed value -- otherwise
+      # the apiserver rejects it outright, to keep an IdP-supplied string
+      # from colliding with a Kubernetes built-in identity.
+      usernamePrefix: ""
+      # Opts out of requiring email_verified=true when usernameClaim is
+      # "email" (the default). Has no effect for any other usernameClaim.
+      # Leave this false unless you have verified your IdP never issues an
+      # unverified email in this claim.
+      allowUnverifiedEmail: false
+      # Claim carrying group memberships (SubjectAccessReview groups).
+      groupsClaim: groups
+      # Prepended to every group claim value, for the same reason as
+      # usernamePrefix.
+      groupsPrefix: ""
+      # JWT signing algorithms accepted. Empty uses the apiserver's default
+      # allowlist (RS256, ES256) rather than whatever the issuer's discovery
+      # document advertises.
+      supportedSigningAlgs: []
+      # Accepted clock skew when validating token expiry / not-before.
+      # Must not exceed 5m.
+      clockSkewLeeway: 30s
+
+    # TokenReview-based authentication for in-cluster callers, including
+    # the worker's per-project michelangelo-runner tokens (see
+    # worker.runnerToken below).
+    serviceAccounts:
+      enabled: true
+      # Audiences TokenReview accepts. Empty accepts the cluster API
+      # server's default audiences -- fine for a single-cluster dev setup,
+      # but in production list the exact audience(s) you issue projected
+      # tokens with, so a token minted for an unrelated API cannot be
+      # replayed against this one.
+      audiences: []
+
+    # SubjectAccessReview decision cache. Bounds how long a revoked
+    # RoleBinding can still be honored; 0s disables that cache.
+    sarCache:
+      allowTTL: 10s
+      denyTTL: 10s
+
+    # Project namespaces that get a michelangelo-runner ServiceAccount and
+    # an editor RoleBinding, the identity the worker's pipeline activities
+    # run as when worker.runnerToken.enabled is on. The namespaces must
+    # already exist.
+    runnerProjects: []
+
   # Default values applied when creating PipelineRun/Model objects that don't
   # set them explicitly. Empty (the default) means the apiserver falls back to
   # its own write-time sentinel ("unspecified") rather than a guessed real
   # environment — see helm/michelangelo/README.md#values-reference.
   pipelineRunDefaults:
     environment: ""
+
+  # Declarative pipelines (manifest type DECLARATIVE). Off by default.
+  # Off: the apiserver rejects DECLARATIVE creates and updates with
+  #   FailedPrecondition.
+  # On: the apiserver validates each DECLARATIVE pipeline against an
+  #   interpreter release and pins the pipeline to it.
+  # Before you enable it:
+  #   - If apiserver.crdSync.enableUpdate is false, apply the updated Pipeline
+  #     CRD first. Otherwise Kubernetes drops interpreterPin without an error,
+  #     and the controller marks the pipeline ERROR.
+  #   - The controller marks any DECLARATIVE pipeline without a pin ERROR,
+  #     with the flag on or off. This includes a pipeline written with kubectl.
+  #   - The chart sets no memory limit in `resources`. The apiserver decodes
+  #     each DECLARATIVE write in memory, up to 512 KiB of content.
+  # The apiserver loads the releases once at start. A change to `releases`
+  # restarts the apiserver. On a rolling update, an old pod does not know a
+  # new release. Roll out in three upgrades: add the new release, then switch
+  # defaultInterpreter, then remove the old release.
+  # A pipeline can move to any loaded release. Remove a release only when no
+  # pipeline uses it.
+  # All releases share one ConfigMap, which has a 1 MiB limit.
+  # See "Declarative pipelines (alpha)" in README.md.
+  declarative:
+    enabled: false
+    # Release version that a new pipeline is pinned to when the request names
+    # no interpreter_pin.version. Required when enabled; it must be a key of
+    # `releases`.
+    defaultInterpreter: ""
+    # Directory where the releases ConfigMap is mounted.
+    releasesDir: /etc/michelangelo/declarative/releases
+    # Maps each release version to the YAML text of its release file. The
+    # chart writes each one as <version>.yaml. Do not change a release file
+    # after you publish it. A changed digest blocks updates to every pipeline
+    # pinned to that version. An edit to task_types under the same version and
+    # digest is not detected. To change a release, add a new version.
+    # Escape each dot in a version
+    # on the command line, or --set-file reads it as a nested key. Example:
+    #   helm upgrade ... --set-file 'apiserver.declarative.releases.core-v1\.4\.2=core-v1.4.2.yaml'
+    releases: {}
 
   # Resource requests and limits. Override per-service if you need different
   # allocations than the global `resources` block below.
@@ -241,6 +390,16 @@ envoy:
   # of ui.ingress.hosts[0].host.
   corsOrigins: ""
 
+  # Set to true only if the UI is fronted by an auth proxy (e.g. oauth2-proxy)
+  # that authenticates callers via a cross-origin session cookie shared with
+  # envoy's host — see docs/operator-guides/setup/ui-authentication.md.
+  # Requires corsOrigins above to name a specific origin: Envoy's CORS filter
+  # reflects the caller's actual Origin header on a match rather than sending
+  # a literal "*", so leaving corsOrigins at its wildcard default would let
+  # any origin make authenticated, credentialed calls. Enforced by a chart
+  # validation — see templates/validations.yaml.
+  corsAllowCredentials: false
+
   resources: {}
 
   service:
@@ -284,6 +443,15 @@ ui:
   # Local k3d: "http://localhost:8081"
   # Production: "https://michelangelo.example.com/api"
   apiBaseUrl: ""
+
+  # fetch()'s credentials mode for every API call the UI makes. Leave empty
+  # for the default ("same-origin"). Set to "include" only when apiBaseUrl is
+  # a different origin than the UI itself and that origin is fronted by an
+  # auth proxy (e.g. oauth2-proxy) authenticating callers via a cross-origin
+  # session cookie — see docs/operator-guides/setup/ui-authentication.md.
+  # Requires envoy.corsAllowCredentials=true with a matching, non-wildcard
+  # envoy.corsOrigins, or the browser discards every response.
+  apiCredentials: ""
 
   resources:
     requests:
@@ -336,6 +504,28 @@ worker:
     level: info
     development: true
     encoding: console
+
+  # Per-project machine identity for the worker's API-server calls. When
+  # enabled, the worker mints a short-lived token for the target project's
+  # michelangelo-runner ServiceAccount (TokenRequest API) and attaches it
+  # as a bearer header, so each pipeline runs with that project's RBAC
+  # grants only. Requires apiserver.auth.mode=k8s-rbac with
+  # serviceAccounts.enabled, plus the runner ServiceAccounts
+  # (apiserver.auth.runnerProjects) and the token-mint grant the chart
+  # ships alongside this flag. Disabled, the worker sends no credential.
+  # The stock worker image includes worker.RunnerTokenModule, which this
+  # needs. A custom worker binary must include it too (enabled without it
+  # fails worker startup), and one that injects its own outbound middleware
+  # must leave it out and keep this disabled.
+  runnerToken:
+    enabled: false
+    # Audiences requested for the minted tokens; when
+    # apiserver.auth.serviceAccounts.audiences is set, list one of them.
+    audiences: []
+    # Requested lifetime for minted tokens. Empty leaves the cluster's
+    # TokenRequest default; Kubernetes enforces its own minimum (10
+    # minutes) regardless of what's requested here.
+    ttl: ""
 
   resources: {}
 
@@ -454,26 +644,6 @@ controllermgr:
   # {pathPrefix}/cluster-history/raycluster/{namespace}/{cluster}/{session}/{node}/
   # Ref: https://github.com/ray-project/kuberay/tree/master/historyserver
   jobs:
-    # Job admission backend. Mirrors the Go config path: jobs.scheduler
-    scheduler:
-      # "default": the in-process scheduler assigns and dispatches directly.
-      # "kueue": jobs headed for compute clusters marked with
-      # scheduler_type: SCHEDULER_TYPE_KUEUE are validated against their
-      # project's Kueue LocalQueue before dispatch, and the dispatched
-      # RayCluster carries the kueue.x-k8s.io/queue-name label so Kueue on the
-      # compute cluster gang-admits it. Clusters without the marker behave
-      # exactly as "default".
-      backend: default
-      kueue:
-        # LocalQueue naming convention; "{project}" is replaced with the
-        # job's project. Empty uses the built-in default "ma-{project}".
-        localQueueTemplate: ""
-        # kueue.x-k8s.io API version on the compute clusters, for the
-        # LocalQueue existence check. Empty uses the built-in default
-        # "v1beta2" (Kueue v0.15+); set "v1beta1" for older Kueue releases.
-        apiVersion: ""
-        # Per-project LocalQueue overrides, e.g. {team-a: shared-queue}.
-        localQueueOverrides: {}
     k8sengine:
       mapper:
         logPersistence:
@@ -498,7 +668,7 @@ controllermgr:
           # Secret (michelangelo.objectStorageSecretName) when empty.
           credentialsSecret: ""
 
-          # Set S3DISABLE_SSL=true on the collector. Enable for in-cluster MinIO; disable for OCI/S3.
+          # Set S3DISABLE_SSL=true on the collector. Enable for an in-cluster object store (MinIO, SeaweedFS); disable for OCI/S3.
           s3DisableSSL: true
 
           # RAY_DASHBOARD_AGGREGATOR_AGENT_EXPOSABLE_EVENT_TYPES on every Ray
@@ -514,8 +684,11 @@ controllermgr:
           # Empty string disables log_url emission.
           # Example (History Server deep link, live or replayed dashboard; see values-k3d.yaml):
           #   "http://localhost:3001/enter_cluster/{{.RayLocalNamespace}}/raycluster/{{.ClusterName}}/#/overview"
-          # Example (object-storage console, raw files only):
+          # Example (MinIO console, raw files only):
           #   "http://localhost:9090/browser/{{.Bucket}}/{{.PathPrefix}}/cluster-history/raycluster/{{.RayLocalNamespace}}/{{.ClusterName}}/"
+          # SeaweedFS has no equivalent bucket-browser URL in the sandbox (its
+          # all-in-one mode ships no UI); use the History Server link above, or
+          # your SeaweedFS filer UI URL if you run one.
           logURLFormat: ""
 
   resources: {}

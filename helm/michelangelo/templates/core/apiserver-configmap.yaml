@@ -1,3 +1,4 @@
+{{- $auth := include "michelangelo.authValues" . | fromJson -}}
 {{- if .Values.apiserver.enabled }}
 apiVersion: v1
 kind: ConfigMap
@@ -19,6 +20,55 @@ data:
         enableCRDUpdate: {{ .Values.apiserver.crdSync.enableUpdate }}
       pipelineRunDefaults:
         environment: {{ .Values.apiserver.pipelineRunDefaults.environment | default "" | quote }}
+      {{- with .Values.apiserver.declarative }}
+      {{- if .enabled }}
+      declarative:
+        enabled: true
+        defaultInterpreter: {{ required "apiserver.declarative.defaultInterpreter is required when apiserver.declarative.enabled=true" .defaultInterpreter | quote }}
+        releasesDir: {{ required "apiserver.declarative.releasesDir is required when apiserver.declarative.enabled=true" .releasesDir | quote }}
+      {{- end }}
+      {{- end }}
+      {{- if eq $auth.mode "k8s-rbac" }}
+      auth:
+        mode: {{ $auth.mode | quote }}
+        {{- if $auth.oidc.issuerUrl }}
+        oidc:
+          issuerUrl: {{ $auth.oidc.issuerUrl | quote }}
+          audiences:
+            {{- range $auth.oidc.audiences }}
+            - {{ . | quote }}
+            {{- end }}
+          usernameClaim: {{ $auth.oidc.usernameClaim | quote }}
+          {{- with $auth.oidc.usernamePrefix }}
+          usernamePrefix: {{ . | quote }}
+          {{- end }}
+          allowUnverifiedEmail: {{ $auth.oidc.allowUnverifiedEmail }}
+          groupsClaim: {{ $auth.oidc.groupsClaim | quote }}
+          {{- with $auth.oidc.groupsPrefix }}
+          groupsPrefix: {{ . | quote }}
+          {{- end }}
+          {{- with $auth.oidc.supportedSigningAlgs }}
+          supportedSigningAlgs:
+            {{- range . }}
+            - {{ . | quote }}
+            {{- end }}
+          {{- end }}
+          clockSkewLeeway: {{ $auth.oidc.clockSkewLeeway }}
+        {{- end }}
+        {{- if $auth.serviceAccounts.enabled }}
+        serviceAccounts:
+          enabled: true
+          {{- with $auth.serviceAccounts.audiences }}
+          audiences:
+            {{- range . }}
+            - {{ . | quote }}
+            {{- end }}
+          {{- end }}
+        {{- end }}
+        sarCache:
+          allowTTL: {{ $auth.sarCache.allowTTL }}
+          denyTTL: {{ $auth.sarCache.denyTTL }}
+      {{- end }}
     metadataStorage:
       enableMetadataStorage: {{ .Values.apiserver.metadataStorage.enable }}
     mysql:

@@ -3,7 +3,10 @@
 import argparse
 import subprocess
 from unittest import TestCase
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
+
+import pytest
+import yaml
 
 from michelangelo.cli.sandbox import sandbox
 
@@ -46,6 +49,7 @@ class CreateFunctionTest(TestCase):
         # Setup namespace with create_compute_cluster=True
         ns = argparse.Namespace(
             workflow="cadence",
+            object_store="minio",
             exclude=[],
             include_experimental=[],
             create_compute_cluster=True,
@@ -106,6 +110,7 @@ class CreateFunctionTest(TestCase):
         # Setup namespace with create_compute_cluster=False
         ns = argparse.Namespace(
             workflow="cadence",
+            object_store="minio",
             exclude=[],
             include_experimental=[],
             create_compute_cluster=False,
@@ -167,6 +172,7 @@ class CreateFunctionTest(TestCase):
         """With --exclude ray, the History Server images are still imported."""
         ns = argparse.Namespace(
             workflow="cadence",
+            object_store="minio",
             exclude=["ray"],
             include_experimental=[],
             create_compute_cluster=False,
@@ -498,6 +504,86 @@ class ArgumentParsingTest(TestCase):
         ns = self._parse(["create"])
         self.assertEqual(ns.helm_set, [])
 
+    def test_create_object_store_defaults_to_none(self):
+        """`ma sandbox create` without --object-store leaves it unresolved.
+
+        `_create` resolves None to seaweedfs; argparse sets no static default.
+        """
+        ns = self._parse(["create"])
+        self.assertIsNone(ns.object_store)
+
+    def test_sync_object_store_defaults_to_none(self):
+        """`ma sandbox sync` without --object-store leaves it unresolved.
+
+        `_sync` keeps an existing cluster's backend, so there is no static default.
+        """
+        ns = self._parse(["sync"])
+        self.assertIsNone(ns.object_store)
+
+    def test_create_accepts_object_store_minio(self):
+        """`ma sandbox create --object-store minio` (deprecated) parses through."""
+        ns = self._parse(["create", "--object-store", "minio"])
+        self.assertEqual(ns.object_store, "minio")
+
+    def test_create_accepts_object_store_seaweedfs(self):
+        """`ma sandbox create --object-store seaweedfs` parses through."""
+        ns = self._parse(["create", "--object-store", "seaweedfs"])
+        self.assertEqual(ns.object_store, "seaweedfs")
+
+    def test_create_rejects_unknown_object_store(self):
+        """An unsupported --object-store value is rejected by argparse."""
+        with self.assertRaises(SystemExit):
+            self._parse(["create", "--object-store", "ceph"])
+
+
+class DeployServicesObjectStoreTest(TestCase):
+    """Tests for `_deploy_services`'s object-store resource selection."""
+
+    def _run_deploy_services(self, object_store):
+        ns = argparse.Namespace(
+            workflow="cadence",
+            object_store=object_store,
+            exclude=[],
+            include_experimental=[],
+            create_compute_cluster=False,
+            compute_cluster_name="test-compute-cluster",
+        )
+        with (
+            patch("michelangelo.cli.sandbox.sandbox._kube_apply") as mock_kube_apply,
+            patch("michelangelo.cli.sandbox.sandbox._create_bucket_setup"),
+            patch("michelangelo.cli.sandbox.sandbox._import_log_persistence_images"),
+            patch("michelangelo.cli.sandbox.sandbox._ensure_credentials_secret"),
+            patch("michelangelo.cli.sandbox.sandbox._sync_config_from_secret"),
+            patch("michelangelo.cli.sandbox.sandbox._assert_command"),
+            patch(
+                "michelangelo.cli.sandbox.sandbox.subprocess.check_output",
+                return_value=b"",
+            ),
+            patch("michelangelo.cli.sandbox.sandbox._create_kuberay_operator"),
+            patch("michelangelo.cli.sandbox.sandbox._create_spark_operator"),
+            patch("michelangelo.cli.sandbox.sandbox._kube_wait"),
+            patch("michelangelo.cli.sandbox.sandbox._deploy_app_services"),
+            patch("michelangelo.cli.sandbox.sandbox._create_cadence_domain"),
+            patch("michelangelo.cli.sandbox.sandbox._create_compute_cluster_crd"),
+            patch("michelangelo.cli.sandbox.sandbox._apply_compute_cluster_rbac"),
+            patch("michelangelo.cli.sandbox.sandbox._create_compute_cluster_secrets"),
+        ):
+            sandbox._deploy_services(ns)
+        applied = {call.args[0].name for call in mock_kube_apply.call_args_list}
+        return applied
+
+    def test_minio_object_store_applies_minio_yaml(self):
+        """object_store="minio" applies minio.yaml only."""
+        applied = self._run_deploy_services("minio")
+        self.assertIn("minio.yaml", applied)
+        self.assertNotIn("weed-server.yaml", applied)
+
+    def test_seaweedfs_object_store_applies_weed_server_yaml(self):
+        """object_store="seaweedfs" applies weed-server.yaml only."""
+        applied = self._run_deploy_services("seaweedfs")
+        self.assertIn("weed-server.yaml", applied)
+        self.assertNotIn("minio.yaml", applied)
+
 
 class K3dImageImportTest(TestCase):
     """Tests for _k3d_import_image."""
@@ -611,6 +697,136 @@ class TestEnsurePodRunning:
         _, apply = self._run("Running|ghcr.io/old/mysql:arm64-only\n")
 
         apply.assert_called_once()
+
+
+class TestObjectstoreService:
+    """The `objectstore` Service is applied on create and sync, per backend."""
+
+    def _apply(self, object_store, legacy_type="NodePort"):
+        from michelangelo.cli.sandbox.sandbox import _ensure_objectstore_service
+
+        calls = []
+        applied = {}
+        aliases = []
+
+        def fake_run(args, **kwargs):
+            calls.append(("run", tuple(args)))
+            return MagicMock(returncode=0, stdout=legacy_type)
+
+        def fake_apply(path, context=None):
+            calls.append(("apply", path.name))
+            docs = list(yaml.safe_load_all(path.read_text()))
+            applied.update(docs[0])
+            aliases.extend(docs[1:])
+
+        with (
+            patch("michelangelo.cli.sandbox.sandbox.subprocess.run", fake_run),
+            patch("michelangelo.cli.sandbox.sandbox._kube_apply", fake_apply),
+        ):
+            _ensure_objectstore_service(argparse.Namespace(object_store=object_store))
+        applied["_aliases"] = aliases
+        return calls, applied
+
+    def test_legacy_minio_service_is_deleted_before_apply(self):
+        """The old `minio` Service holds the NodePorts, so it must go first."""
+        calls, _ = self._apply("minio")
+        delete = ("kubectl", "delete", "svc", "minio", "--ignore-not-found=true")
+        assert ("run", delete) in calls
+        assert calls.index(("run", delete)) < calls.index(
+            ("apply", "objectstore-service.yaml")
+        )
+
+    def test_minio_alias_is_not_deleted_on_repeat_sync(self):
+        """An existing ClusterIP alias is left alone, so repeat syncs don't blip."""
+        calls, _ = self._apply("minio", legacy_type="ClusterIP")
+        assert not any("delete" in c[1] for c in calls if c[0] == "run")
+
+    def test_minio_alias_has_no_nodeports_and_follows_backend(self):
+        """`minio:9091` keeps resolving without claiming NodePorts."""
+        for backend in ("minio", "seaweedfs"):
+            alias = self._apply(backend)[1]["_aliases"][0]
+            assert alias["metadata"]["name"] == "minio"
+            assert alias["spec"]["type"] == "ClusterIP"
+            assert alias["spec"]["selector"] == {"app": backend}
+            assert all("nodePort" not in p for p in alias["spec"]["ports"])
+
+    def test_selector_follows_backend(self):
+        """The Service selects the chosen backend's Pod."""
+        assert self._apply("minio")[1]["spec"]["selector"] == {"app": "minio"}
+        assert self._apply("seaweedfs")[1]["spec"]["selector"] == {"app": "seaweedfs"}
+
+    def test_pod_manifests_do_not_define_the_service(self):
+        """Only objectstore-service.yaml defines it, so NodePorts can't clash."""
+        from michelangelo.cli.sandbox import sandbox
+
+        for name in ("minio.yaml", "weed-server.yaml"):
+            with open(sandbox._dir / "resources" / name) as f:
+                kinds = {d["kind"] for d in yaml.safe_load_all(f) if d}
+            assert kinds == {"Pod"}, name
+
+    def test_service_nodeports_match_cluster_mappings(self):
+        """30007/30008 are the ports the k3d cluster maps to 9091/9090."""
+        from michelangelo.cli.sandbox import sandbox
+
+        with open(sandbox._dir / "resources" / "objectstore-service.yaml") as f:
+            ports = {
+                p["port"]: p["nodePort"] for p in yaml.safe_load(f)["spec"]["ports"]
+            }
+        assert ports == {9090: 30008, 9091: 30007}
+
+
+class TestCheckObjectStoreBackend:
+    """sync refuses to run onto a cluster that has the other backend's pod."""
+
+    def _check(self, object_store, existing_pods):
+        from michelangelo.cli.sandbox.sandbox import _check_object_store_backend
+
+        def fake_run(args, **kwargs):
+            # Lookups use --ignore-not-found, so an absent Pod is an empty
+            # successful result rather than a nonzero exit.
+            assert args[:3] == ["kubectl", "get", "pod"]
+            assert "--ignore-not-found=true" in args
+            name = args[3]
+            return MagicMock(
+                returncode=0, stdout=f"pod/{name}" if name in existing_pods else ""
+            )
+
+        with patch("michelangelo.cli.sandbox.sandbox.subprocess.run", fake_run):
+            _check_object_store_backend(argparse.Namespace(object_store=object_store))
+
+    def test_same_backend_is_allowed(self):
+        """A minio cluster synced with --object-store minio is fine."""
+        self._check("minio", {"minio"})
+
+    def test_fresh_cluster_is_allowed(self):
+        """No object-store pod yet: nothing to conflict with."""
+        self._check("seaweedfs", set())
+
+    def test_other_backend_is_refused_with_guidance(self):
+        """Syncing minio onto a seaweedfs cluster exits and names the fix."""
+        with pytest.raises(SystemExit) as exc:
+            self._check("minio", {"seaweedfs"})
+        assert "--object-store seaweedfs" in str(exc.value)
+        assert "ma sandbox delete" in str(exc.value)
+
+
+class TestEnsureObjectStoreRunning:
+    """_ensure_object_store_running checks only the selected backend's pod."""
+
+    def _run(self, object_store):
+        from michelangelo.cli.sandbox.sandbox import _ensure_object_store_running
+
+        with patch("michelangelo.cli.sandbox.sandbox._ensure_pod_running") as ensure:
+            _ensure_object_store_running(argparse.Namespace(object_store=object_store))
+        return ensure
+
+    def test_minio_backend_checks_minio_pod(self):
+        """The minio backend checks the minio pod from minio.yaml."""
+        self._run("minio").assert_called_once_with("minio", "minio.yaml")
+
+    def test_seaweedfs_backend_checks_seaweedfs_pod(self):
+        """SeaweedFS must not recreate a minio pod, which would steal the Service."""
+        self._run("seaweedfs").assert_called_once_with("seaweedfs", "weed-server.yaml")
 
 
 class TestManifestPodImage:

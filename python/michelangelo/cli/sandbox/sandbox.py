@@ -2,6 +2,8 @@
 
 import argparse
 import base64
+import json
+import re
 import shutil
 import string
 import subprocess
@@ -30,13 +32,6 @@ _michelangelo_sandbox_kube_cluster_name = "michelangelo-sandbox"
 _cadence_domain = "default"
 _default_compute_kube_cluster_name = "michelangelo-compute-0"
 
-# Kueue release installed on demo compute clusters. 0.15+ serves
-# kueue.x-k8s.io/v1beta2, matching the control plane's default apiVersion for
-# the LocalQueue existence check, and enables the RayCluster integration in
-# its default configuration.
-_kueue_version = "0.15.0"
-_kueue_demo_dir = _dir / "demo" / "kueue"
-
 # Path to the Michelangelo Helm chart (relative to this file)
 _chart_dir = Path(__file__).parent.parent.parent.parent.parent / "helm" / "michelangelo"
 
@@ -47,8 +42,8 @@ _values_k3d_path = _chart_dir / "values-k3d.yaml"
 # These are raw YAML resources deployed by _deploy_services() directly.
 _infra_ports = [
     "3306:30001",  # MySQL
-    "9091:30007",  # MinIO
-    "9090:30008",  # MinIO Console
+    "9091:30007",  # object store S3 API (SeaweedFS or MinIO)
+    "9090:30008",  # object store UI (MinIO Console or SeaweedFS Filer)
     "3000:30012",  # Grafana
     "9092:30015",  # Prometheus
     "5001:30013",  # MLflow Tracking Server
@@ -181,6 +176,16 @@ def init_arguments(p: argparse.ArgumentParser):
         help="Choose workflow engine: cadence or temporal (default: cadence).",
     )
     create_p.add_argument(
+        "--object-store",
+        choices=["minio", "seaweedfs"],
+        default=None,
+        help=(
+            "Choose object storage backend: minio or seaweedfs. New sandboxes "
+            "default to seaweedfs; an existing sandbox keeps its backend. "
+            "minio is deprecated."
+        ),
+    )
+    create_p.add_argument(
         "--wait-timeout",
         type=int,
         default=600,
@@ -240,6 +245,16 @@ def init_arguments(p: argparse.ArgumentParser):
         help="Choose workflow engine: cadence or temporal (default: cadence).",
     )
     sync_p.add_argument(
+        "--object-store",
+        choices=["minio", "seaweedfs"],
+        default=None,
+        help=(
+            "Choose object storage backend: minio or seaweedfs. New sandboxes "
+            "default to seaweedfs; an existing sandbox keeps its backend. "
+            "minio is deprecated."
+        ),
+    )
+    sync_p.add_argument(
         "--wait-timeout",
         type=int,
         default=600,
@@ -271,22 +286,6 @@ def init_arguments(p: argparse.ArgumentParser):
     _ = demo_sp.add_parser(
         "inference-multicluster",
         help=("Create a multi-cluster inference server demo."),
-    )
-    kueue_p = demo_sp.add_parser(
-        "kueue",
-        help=(
-            "Mark a registered compute cluster as Kueue-managed: install Kueue "
-            "on it, create the demo ClusterQueue/LocalQueue, and set "
-            "scheduler_type on its Cluster CR."
-        ),
-    )
-    kueue_p.add_argument(
-        "--compute-cluster-name",
-        default=_michelangelo_sandbox_kube_cluster_name,
-        help=(
-            "k3d cluster to Kueue-manage (default: the sandbox cluster itself, "
-            "which doubles as the default compute cluster)."
-        ),
     )
 
     snapshot_p = sp.add_parser(
@@ -411,6 +410,8 @@ def _export_mac_ca_bundle() -> Optional[str]:
 
 def _create(ns: argparse.Namespace):
     assert ns
+    ns.object_store = _resolve_object_store(ns, cluster_exists=False)
+    _warn_if_minio(ns.object_store)
     infra_ports = [
         p for p in _infra_ports if _infra_port_owner.get(p) not in ns.exclude
     ]
@@ -446,11 +447,46 @@ def _create(ns: argparse.Namespace):
     _deploy_services(ns)
 
 
+def _helm_release_upgradable() -> bool:
+    """Whether the michelangelo release can be upgraded in place.
+
+    A release is upgradable when it is `deployed`, or when an earlier upgrade
+    left it `failed` (revision > 1). A failed first install has nothing to
+    preserve, and a missing release has nothing to upgrade; both are
+    reinstalled from scratch.
+    """
+    result = subprocess.run(
+        ["helm", "status", "michelangelo", "-o", "json"],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        return False
+    release = json.loads(result.stdout)
+    status = release["info"]["status"]
+    return status == "deployed" or (status == "failed" and release["version"] > 1)
+
+
+def _helm_force_conflicts_args() -> list[str]:
+    """`--force-conflicts` for `helm upgrade`, on Helm versions that have it.
+
+    The flag arrived with server-side apply in Helm 4. Helm 3 rejects it as an
+    unknown flag, and applies client-side, so it has no conflicts to force.
+    """
+    result = subprocess.run(
+        ["helm", "version", "--template", "{{.Version}}"],
+        capture_output=True,
+        text=True,
+    )
+    match = re.match(r"v(\d+)\.", result.stdout.strip())
+    return ["--force-conflicts"] if match and int(match.group(1)) >= 4 else []
+
+
 def _sync(ns: argparse.Namespace):
     """Restart only Michelangelo app services in an existing cluster.
 
-    Infrastructure (MySQL, Cadence, MinIO, Grafana, Prometheus, kuberay,
-    spark-operator) is left running as-is.  Only the Michelangelo application
+    Infrastructure (MySQL, Cadence, the object store, Grafana, Prometheus,
+    kuberay, spark-operator) is left running as-is.  Only the Michelangelo application
     pods (apiserver, envoy, ui) are restarted so that a new image/config is
     picked up quickly without touching the long-initializing infra.
 
@@ -494,27 +530,28 @@ def _sync(ns: argparse.Namespace):
     )
 
     # Upgrade or install the control plane via Helm.
-    # Infrastructure (mysql, cadence, minio, grafana, prometheus) is left running.
+    # Infrastructure (mysql, cadence, object store, grafana, prometheus) is left
+    # running.
 
+    # Resolve and check the backend first so a refusal happens before any
+    # slower step.
+    ns.object_store = _resolve_object_store(ns, cluster_exists=True)
+    _check_object_store_backend(ns)
+    _warn_if_minio(ns.object_store)
     _ensure_mysql_running()
-    _ensure_minio_running()
+    _ensure_objectstore_service(ns)
+    _ensure_object_store_running(ns)
     _refresh_mysql_schema()
 
     _ensure_credentials_secret()
+    # Clusters created before the objectstore rename still have the old
+    # endpoint in michelangelo-config; refresh it and re-sync credentials.
+    _kube_apply(_dir / "resources" / "michelangelo-config.yaml")
+    _sync_config_from_secret()
     _helm_ensure_repos()
     helm_args = _build_helm_set_args(ns)
 
-    # Check if there is a healthy deployed release we can upgrade.
-    status_result = subprocess.run(
-        ["helm", "status", "michelangelo", "-o", "json"],
-        capture_output=True,
-        text=True,
-    )
-    release_healthy = (
-        status_result.returncode == 0 and '"status":"deployed"' in status_result.stdout
-    )
-
-    if release_healthy:
+    if _helm_release_upgradable():
         # Healthy release: upgrade in-place, keeping infra running.
         # Download sub-chart dependencies first, then extract them into
         # directories — Helm 4 requires extracted directories in charts/,
@@ -530,8 +567,14 @@ def _sync(ns: argparse.Namespace):
             "-f",
             str(_chart_dir / "values-k3d.yaml"),
             "--reuse-values",
+            # Helm 4 applies server-side; fields last written by `kubectl set
+            # image` or `kubectl apply` belong to other managers and make the
+            # upgrade fail with a conflict. The chart is the source of truth in
+            # a sandbox.
+            *_helm_force_conflicts_args(),
             *helm_args,
         )
+        _ensure_cadence_domain(ns)
         # Force-restart app deployments so they always pick up the latest
         # configmap values (helm upgrade only restarts pods when the pod
         # template spec changes, but values-only changes may not alter it).
@@ -590,19 +633,9 @@ def _sync(ns: argparse.Namespace):
             str(_chart_dir / "values-k3d.yaml"),
             *helm_args,
         )
+        _ensure_cadence_domain(ns)
 
-    try:
-        _helm_wait(ns)
-    finally:
-        # Register the Cadence domain even if _helm_wait() times out. Both
-        # _create() and the install path above call _create_cadence_domain()
-        # after helm succeeds, but _helm_wait() uses kubectl wait (not helm
-        # --wait) and can time out while Cadence is still initialising. Running
-        # this in a finally block ensures the domain is always registered,
-        # regardless of whether all pods became ready within the timeout.
-        # _create_cadence_domain treats "domain already exists" as success.
-        if ns.workflow == "cadence":
-            _create_cadence_domain([])
+    _helm_wait(ns)
 
 
 def _manifest_pod_image(manifest: str, name: str) -> str:
@@ -665,9 +698,201 @@ def _ensure_mysql_running():
     _ensure_pod_running("mysql", "mysql.yaml")
 
 
-def _ensure_minio_running():
-    """Make sure the minio pod is up; pipeline registration uploads to it."""
-    _ensure_pod_running("minio", "minio.yaml")
+def _ensure_objectstore_service(ns: argparse.Namespace):
+    """Point the `objectstore` Service at the selected backend's Pod.
+
+    Applied on every create and sync, so clusters created before the Service
+    was renamed from `minio` get it too. A legacy NodePort `minio` Service is
+    removed first because it holds NodePorts 30007/30008, which `objectstore`
+    needs. Port 9090 is the MinIO Console, or the SeaweedFS filer UI (Pod port
+    8888) under SeaweedFS. A ClusterIP `minio` alias (no NodePorts) is kept so
+    configs that still say `minio:9091` (older ConfigMaps, custom configs) keep
+    resolving. Under SeaweedFS only the alias's 9091 is useful; its 9090 has no
+    targetPort override and reaches nothing.
+    """
+    pod = "seaweedfs" if ns.object_store == "seaweedfs" else "minio"
+    legacy_type = subprocess.run(
+        ["kubectl", "get", "svc", "minio", "-o", "jsonpath={.spec.type}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout.strip()
+    if legacy_type == "NodePort":
+        subprocess.run(
+            ["kubectl", "delete", "svc", "minio", "--ignore-not-found=true"],
+            capture_output=True,
+            check=False,
+        )
+    with open(_dir / "resources" / "objectstore-service.yaml") as f:
+        service = yaml.safe_load(f)
+    service["spec"]["selector"] = {"app": pod}
+    alias_ports = [
+        {"port": p["port"], "name": p["name"]} for p in service["spec"]["ports"]
+    ]
+    if pod == "seaweedfs":
+        # Nothing listens on 9090 in the SeaweedFS Pod, so send it to the filer
+        # web UI (8888) instead of leaving host port 9090 dead.
+        for port in service["spec"]["ports"]:
+            if port["port"] == 9090:
+                port["targetPort"] = 8888
+    alias = {
+        "apiVersion": "v1",
+        "kind": "Service",
+        "metadata": {"name": "minio", "labels": {"app": "objectstore"}},
+        "spec": {
+            "type": "ClusterIP",
+            "ports": alias_ports,
+            "selector": {"app": pod},
+        },
+    }
+    with tempfile.TemporaryDirectory() as tmp:
+        rendered = Path(tmp) / "objectstore-service.yaml"
+        rendered.write_text(yaml.safe_dump_all([service, alias]))
+        _kube_apply(rendered)
+
+
+def _kubectl_output(*args: str) -> str:
+    """Return stripped stdout of a read-only kubectl lookup.
+
+    Callers pass `--ignore-not-found=true`, so an empty result means the
+    object is absent. A nonzero exit means the cluster state is unknown; the
+    sync stops here, before the `objectstore` Service is touched, rather than
+    guessing a backend and possibly repointing the Service away from live
+    data.
+    """
+    cmd = ["kubectl", *args]
+    result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if result.returncode != 0:
+        detail = (result.stderr or "").strip() or f"exit code {result.returncode}"
+        sys.exit(
+            f"Could not read the object-store state from the cluster "
+            f"(`{' '.join(cmd)}` failed: {detail}). Nothing was changed. Check "
+            f"that kubectl can reach the sandbox cluster and re-run the command."
+        )
+    return (result.stdout or "").strip()
+
+
+def _pod_exists(name: str) -> bool:
+    """Return whether the Pod exists; exit if the lookup itself fails."""
+    return bool(
+        _kubectl_output("get", "pod", name, "--ignore-not-found=true", "-o", "name")
+    )
+
+
+def _exit_backend_mismatch(running: str, requested: str):
+    """Refuse to sync a cluster that runs `running` with `requested`."""
+    sys.exit(
+        f"This cluster runs the {running} object store but --object-store is "
+        f"{requested}. Pass --object-store {running} to sync it, or run "
+        f"`ma sandbox delete` and `ma sandbox create --object-store {requested}` "
+        f"to switch (data is not carried over)."
+    )
+
+
+def _resolve_object_store(ns: argparse.Namespace, cluster_exists: bool) -> str:
+    """Pick the object-store backend for this create/sync.
+
+    A new sandbox (create, or sync with no cluster) uses an explicit
+    --object-store, else seaweedfs, without reading the cluster. On an
+    existing cluster the `objectstore` Service selector is read first (it
+    survives a Pod deletion): an explicit flag that conflicts with it is
+    refused, otherwise the flag wins. Without a flag the backend the cluster
+    already runs is kept, detected from that selector, then from which Pod
+    exists, then from a legacy NodePort `minio` Service (pre-rename
+    clusters); otherwise seaweedfs. Any failed lookup exits instead of being
+    treated as "absent".
+    """
+    explicit = getattr(ns, "object_store", None)
+    if not cluster_exists:
+        return explicit or "seaweedfs"
+
+    selector = _kubectl_output(
+        "get",
+        "svc",
+        "objectstore",
+        "--ignore-not-found=true",
+        "-o",
+        "jsonpath={.spec.selector.app}",
+    )
+    if explicit:
+        if selector in ("minio", "seaweedfs") and selector != explicit:
+            _exit_backend_mismatch(selector, explicit)
+        return explicit
+    if selector in ("minio", "seaweedfs"):
+        return selector
+
+    has_minio = _pod_exists("minio")
+    has_seaweedfs = _pod_exists("seaweedfs")
+    if has_minio and has_seaweedfs:
+        sys.exit(
+            "This cluster has both a minio and a seaweedfs object-store pod. "
+            "Run `ma sandbox delete` and `ma sandbox create` to start clean "
+            "(data is not carried over)."
+        )
+    if has_minio:
+        return "minio"
+    if has_seaweedfs:
+        return "seaweedfs"
+
+    legacy_type = _kubectl_output(
+        "get", "svc", "minio", "--ignore-not-found=true", "-o", "jsonpath={.spec.type}"
+    )
+    if legacy_type == "NodePort":
+        return "minio"
+    return "seaweedfs"
+
+
+def _warn_if_minio(object_store: str):
+    """Print the MinIO deprecation notice when the resolved backend is minio."""
+    if object_store != "minio":
+        return
+    print(
+        "This sandbox uses MinIO, which is deprecated as a sandbox object "
+        "store and will be removed in a future release. New sandboxes use "
+        "SeaweedFS (S3 API unchanged at objectstore:9091). To move: run "
+        "'ma sandbox delete' and then 'ma sandbox create'. Objects are NOT "
+        "carried over, because each backend keeps its own data directory "
+        "(/shared/minio-data vs /shared/objectstore-data). Re-run your "
+        "pipelines, or copy objects first with any S3 client."
+    )
+
+
+def _check_object_store_backend(ns: argparse.Namespace):
+    """Refuse to sync onto a cluster that runs the other object-store backend.
+
+    The backends keep separate data and share the `objectstore` Service, so
+    switching on a live cluster would leave two pods and an empty store.
+    """
+    other = "minio" if ns.object_store == "seaweedfs" else "seaweedfs"
+    # _pod_exists exits if the lookup fails, so an unreadable cluster is never
+    # mistaken for one without the other backend's Pod.
+    if _pod_exists(other):
+        _exit_backend_mismatch(other, ns.object_store)
+
+
+def _ensure_object_store_running(ns: argparse.Namespace):
+    """Make sure the object-store pod is up; pipeline registration uploads to it.
+
+    Only the selected backend's pod is checked: applying the other backend's
+    manifest would also re-point the shared `objectstore` Service at it.
+    """
+    if ns.object_store == "seaweedfs":
+        _ensure_pod_running("seaweedfs", "weed-server.yaml")
+    else:
+        _ensure_pod_running("minio", "minio.yaml")
+
+
+def _ensure_cadence_domain(ns: argparse.Namespace):
+    """Register the Cadence domain if the workflow engine is Cadence.
+
+    Cadence's domains live in the ``cadence`` MySQL database, which is not
+    part of the helm release and can be recreated empty (e.g. when the MySQL
+    data directory is reinitialised). The michelangelo-worker exits at startup
+    with "Domain default does not exist" in that case, so this must run before
+    the rollout waits that depend on the worker becoming ready.
+    """
+    if ns.workflow == "cadence":
+        _create_cadence_domain([])
 
 
 def _refresh_mysql_schema():
@@ -1071,18 +1296,32 @@ def _deploy_services(ns: argparse.Namespace):
             check=False,
         )
 
-    # MinIO
+    # Object storage. Regardless of backend, the Kubernetes Service is named
+    # "objectstore" with NodePorts 9090/9091 so that consumers
+    # (sandbox-bucket-setup.yaml, history-server.yaml, michelangelo-config.yaml,
+    # etc.) never need to change.
 
-    resources.append("minio.yaml")
-    links.append(
-        (
-            "MinIO Console",
-            "http://localhost:9090",
-            "[Username: michelangeloadmin; Password: michelangeloadmin]",
+    _ensure_objectstore_service(ns)
+
+    if ns.object_store == "seaweedfs":
+        resources.append("weed-server.yaml")
+        # The objectstore Service points host port 9090 at the SeaweedFS filer
+        # UI, which has no authentication, so no console link with
+        # credentials is printed for this backend. The sandbox stays on the
+        # lightweight single-Pod `weed server` all-in-one mode for fast
+        # spin-up/teardown, rather than SeaweedFS's full
+        # master/volume/filer/admin topology.
+    else:
+        resources.append("minio.yaml")
+        links.append(
+            (
+                "MinIO Console",
+                "http://localhost:9090",
+                "[Username: michelangeloadmin; Password: michelangeloadmin]",
+            )
         )
-    )
 
-    # KubeRay History Server (core resource, deployed alongside MinIO)
+    # KubeRay History Server (core resource, deployed alongside the object store)
     resources.append("history-server.yaml")
     links.append(
         (
@@ -1467,12 +1706,7 @@ def _assert_sandbox_cluster_running():
 def _create_demo_crs(ns: argparse.Namespace):
     """Create demo Custom Resources (CRs) for the sandbox environment."""
     assert ns
-    if ns.demo_action not in (
-        "pipeline",
-        "inference",
-        "inference-multicluster",
-        "kueue",
-    ):
+    if ns.demo_action not in ("pipeline", "inference", "inference-multicluster"):
         raise ValueError(f"Unsupported demo action: {ns.demo_action}")
 
     _assert_sandbox_cluster_running()
@@ -1503,8 +1737,6 @@ def _create_demo_crs(ns: argparse.Namespace):
         _create_inference_demo_crs()
     elif ns.demo_action == "inference-multicluster":
         _create_inference_multicluster_demo_crs()
-    elif ns.demo_action == "kueue":
-        _create_kueue_demo_crs(ns)
     else:
         raise ValueError(f"Unsupported demo action: {ns.demo_action}")
 
@@ -1707,7 +1939,7 @@ def _kube_create(path: Path):
 
 
 def _ensure_credentials_secret():
-    """Create object-storage-credentials and aws-credentials Secrets only if absent.
+    """Create the sandbox credentials Secrets only if absent.
 
     This is deliberately create-only: a sandbox VM that was pre-configured
     with non-default credentials (e.g. the GCP CI runner) keeps its own
@@ -2223,7 +2455,7 @@ def _ensure_namespace_exists(namespace: str, context: Optional[str] = None):
 
 
 # Given a cluster name, create a Cluster CRD in the sandbox cluster
-def _create_compute_cluster_crd(cluster_name: str, scheduler_type: str = ""):
+def _create_compute_cluster_crd(cluster_name: str):
     """Create a Cluster CRD for the Ray jobs cluster in the sandbox cluster."""
     # Ensure ma-system namespace exists
     _ensure_namespace_exists("ma-system")
@@ -2267,8 +2499,6 @@ def _create_compute_cluster_crd(cluster_name: str, scheduler_type: str = ""):
             }
         },
     }
-    if scheduler_type:
-        cluster_crd["spec"]["schedulerType"] = scheduler_type
 
     # Create a temporary file for the Cluster CRD
     with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml") as crd_file:
@@ -2996,63 +3226,6 @@ def _upload_demo_tars(demo_dir: Path):
                 print(f"  Uploaded via mc: {tar.name}")
         else:
             print(f"  Uploaded: {tar.name}")
-
-
-def _create_kueue_demo_crs(ns: argparse.Namespace):
-    """Turn a registered compute cluster into a Kueue-managed one.
-
-    Installs Kueue on the target cluster (its default configuration already
-    enables the RayCluster integration), creates a demo ClusterQueue plus the
-    demo project's LocalQueue, and re-applies the cluster's Cluster CR with
-    scheduler_type: SCHEDULER_TYPE_KUEUE so the control plane labels
-    dispatched RayClusters with their LocalQueue.
-    """
-    cluster_name = ns.compute_cluster_name
-    context = f"k3d-{cluster_name}"
-
-    print(f"\n📦 Installing Kueue {_kueue_version} on {cluster_name}...")
-    _exec(
-        "helm",
-        "upgrade",
-        "--install",
-        "kueue",
-        "oci://registry.k8s.io/kueue/charts/kueue",
-        "--kube-context",
-        context,
-        "--version",
-        _kueue_version,
-        "--namespace",
-        "kueue-system",
-        "--create-namespace",
-        "--wait",
-        "--timeout",
-        "5m",
-    )
-
-    # Demo quota: one ClusterQueue for the cluster, one LocalQueue for the
-    # demo project, in the namespace where dispatched RayClusters land.
-    _exec(
-        "kubectl",
-        "--context",
-        context,
-        "apply",
-        "-f",
-        str(_kueue_demo_dir / "queues.yaml"),
-    )
-
-    # Mark the Cluster CR as Kueue-managed.
-    _create_compute_cluster_crd(cluster_name, scheduler_type="SCHEDULER_TYPE_KUEUE")
-
-    print("\n✅ Kueue demo setup complete!")
-    print(f"  • Kueue {_kueue_version} installed on {cluster_name}")
-    print("  • ClusterQueue 'cluster-queue' and LocalQueue 'ma-ma-dev-test' created")
-    print(
-        f"  • Cluster CR '{cluster_name}' marked scheduler_type: SCHEDULER_TYPE_KUEUE"
-    )
-    print()
-    print("Enable the backend on the control plane (the controllermgr restarts")
-    print("automatically on the config change):")
-    print("  ma sandbox sync --set controllermgr.jobs.scheduler.backend=kueue")
 
 
 def _create_pipeline_demo_crs():
