@@ -13,4 +13,3 @@ data:
   # push.py silently falls back to an in-memory, non-persisted registry
   # client instead of registering via the real apiserver API.
   REGISTRY_ENDPOINT: "michelangelo-apiserver:15566"
-  REGISTRY_NAMESPACE: ma-examples
