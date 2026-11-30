@@ -37,6 +37,10 @@
 #      Never creates the other backend's Pod: sync refuses to run while both
 #      exist.
 #   6. Re-import locally-built images into k3d, before sync references them.
+#      Steps 6, 10 and 11 import through import_image(): a single-platform
+#      tarball (a plain `k3d image import <tag>` can import nothing under the
+#      containerd image store, gotcha #40), then a per-node crictl check that
+#      the expected image config digest arrived.
 #   7. Delete app Deployments carrying a kubectl field-manager lock (e.g. from
 #      `kubectl set image`) so Helm's server-side apply can't conflict
 #      (gotcha #12). A failed upgrade would also mark the release "failed" and
@@ -54,7 +58,8 @@
 #      digest pulls + `k3d image import` (gotchas #24-27/#29).
 #  11. Refresh cached ghcr.io `:main` app images that are behind the registry,
 #      compared by image config digest, then restart their Deployments
-#      (gotcha #36). Nodes never refresh a cached `:main` on their own.
+#      (gotcha #36). Nodes never refresh a cached `:main` on their own. Only
+#      Deployments whose refreshed image reached every node get restarted.
 #  12. Backfill compute-cluster CRD/RBAC/secrets (gotcha #4).
 #  13. Make the michelangelo-config ConfigMap's S3 credentials, which Ray and
 #      Spark task pods use, match what the object store actually boots with
@@ -63,8 +68,8 @@
 #  14. Ensure the ma-examples namespace + Project CR (gotchas #10/#11).
 #  15. Verify/register the Cadence domain (gotcha #5).
 #  16. Clean zombie RayClusters (both CRD groups) and failed pods (gotcha #13).
-#   Finally: report pods still unhealthy (minus IGNORE_PODS) and app images
-#   still stale, and exit 2 if any.
+#   Finally: report pods still unhealthy (minus IGNORE_PODS), app images
+#   still stale, and images that didn't reach every node, and exit 2 if any.
 #
 # Usage:
 #   scripts/sandbox/recover-after-restart.sh
@@ -78,7 +83,8 @@
 #   LOCAL_IMAGE_PATTERN  — grep pattern for local images to re-import (default: -local)
 #   SERVERLB_CONTAINER   — k3d serverlb container name (default: k3d-<CLUSTER_NAME>-serverlb)
 #   SERVERLB_PORT_WAIT   — seconds to wait for serverlb's host ports before step 2 fails (default: 30)
-#   IMAGE_PLATFORM       — os/arch to resolve ghcr.io digests for (default: linux/arm64)
+#   IMAGE_PLATFORM       — os/arch to resolve ghcr.io digests for, and to save images
+#                          for import (default: linux/arm64)
 #   VALUES_LOCAL         — Helm overrides file (default: <script dir>/values-local.yaml)
 #   ZSCALER_CA_PEM       — Zscaler root CA appended to a rebuilt CA bundle
 #                          (default: <repo>/../michelangelo-examples/.docker/zscaler-root-ca.pem)
@@ -103,7 +109,8 @@
 #   1 = blocked: missing tool/cluster, wedged Docker ports, nodes not Ready, both object-store
 #       backends' Pods present, mysql/object-store pod stuck terminating, sync's helm step
 #       failed, or SKIP_SYNC=1 with app Deployments missing
-#   2 = completed, but some pods are still unhealthy or app images still stale (listed at the end)
+#   2 = completed, but some pods are still unhealthy, app images still stale, or an image
+#       import didn't reach every node (listed at the end)
 
 set -euo pipefail
 
@@ -143,6 +150,8 @@ APP_DEPLOYMENTS=(michelangelo-apiserver michelangelo-controllermgr michelangelo-
 RESTART_DEPLOYMENTS=(michelangelo-apiserver michelangelo-controllermgr michelangelo-worker history-server)
 TOTAL_STEPS=16
 STALE_IMAGES=()
+# Images from steps 6 and 10 that didn't reach every node (step 11's go to STALE_IMAGES).
+IMPORT_FAILED=()
 STEP=0
 # Set in step 5 from the backend the cluster runs: seaweedfs or minio.
 OBJECT_STORE=""
@@ -526,6 +535,99 @@ except Exception:
 ' || true
 }
 
+# Prints the image config digest stored in the `docker save` archive FILE, or
+# nothing. It's the image ID crictl reports on the nodes, and unlike a manifest
+# digest it doesn't depend on which image store wrote the archive. Reads
+# manifest.json (Docker writes it for `docker load`), else follows index.json
+# down to the $IMAGE_PLATFORM manifest.
+archive_config_digest() {
+  PLATFORM="$IMAGE_PLATFORM" python3 -c '
+import json, os, posixpath, sys, tarfile
+want = os.environ["PLATFORM"].split("/")
+try:
+    tar = tarfile.open(sys.argv[1])
+    names = set(tar.getnames())
+
+    def load(name):
+        return json.load(tar.extractfile(name))
+
+    if "manifest.json" in names:
+        cfg = posixpath.basename(load("manifest.json")[0]["Config"])
+        if cfg.endswith(".json"):
+            cfg = cfg[:-5]
+        print("sha256:" + cfg)
+        sys.exit(0)
+
+    def config_of(desc):
+        doc = load("blobs/" + desc["digest"].replace(":", "/"))
+        if "config" in doc:
+            return doc["config"]["digest"]
+        for m in doc.get("manifests", []):
+            p = m.get("platform", {})
+            if p.get("os") == want[0] and p.get("architecture") == want[-1]:
+                return config_of(m)
+        return ""
+
+    for m in load("index.json").get("manifests", []):
+        d = config_of(m)
+        if d:
+            print(d)
+            break
+except Exception:
+    pass
+' "$1" || true
+}
+
+# Imports IMG into the k3d cluster, then checks each node has it; returns 1 if
+# any node doesn't. A plain `k3d image import IMG` can exit 0 yet import nothing
+# when Docker uses the containerd image store, as Docker Desktop does on the
+# Mac (CLAUDE.md gotcha #40): k3d saves every platform the image index lists,
+# and the nodes skip an archive with platforms missing. So save only
+# $IMAGE_PLATFORM to a tarball first, as `ma sandbox create` does
+# (_k3d_import_image). Fall back to the plain import if this Docker's
+# `docker save` has no --platform. k3d can also report success after failing
+# on one node (gotcha #39), hence the per-node check. The expected config
+# digest is EXPECTED if given, else the archive's; with neither (the fallback),
+# only presence is checked.
+import_image() {
+  local img="$1" want="${2:-}" tmp src out rc=0 got bad="" n short
+  tmp="$(mktemp -d "${TMPDIR:-/tmp}/recover-image.XXXXXX")" || return 1
+  if docker save --platform "$IMAGE_PLATFORM" -o "$tmp/image.tar" "$img" >/dev/null 2>&1; then
+    src="$tmp/image.tar"
+    if [ -z "$want" ]; then
+      want="$(archive_config_digest "$src")"
+    fi
+  else
+    src="$img"
+    log "    docker save --platform $IMAGE_PLATFORM failed for $img — trying a plain k3d image import"
+  fi
+  out="$(k3d image import "$src" -c "$CLUSTER_NAME" 2>&1)" || rc=$?
+  rm -rf "$tmp"
+  if [ "$rc" -ne 0 ]; then
+    log "    WARNING — k3d image import failed for $img (exit $rc):"
+    printf '%s\n' "$out" | tail -5 | sed 's/^/[recover]       /'
+    return 1
+  fi
+  short=""
+  if [ -n "$want" ]; then
+    short=" (${want:7:12})"
+  fi
+  for n in "${NODE_CONTAINERS[@]}"; do
+    got="$(node_config_digest "$n" "$img")"
+    if [ -z "$got" ]; then
+      bad="$bad $n (absent)"
+    elif [ -n "$want" ] && [ "$got" != "$want" ]; then
+      bad="$bad $n (${got:7:12})"
+    fi
+  done
+  if [ -n "$bad" ]; then
+    log "    WARNING — $img$short didn't reach every node; k3d said it imported, but crictl finds:$bad"
+    printf '%s\n' "$out" | tail -5 | sed 's/^/[recover]       /'
+    return 1
+  fi
+  log "    $img$short is on every node."
+}
+
 # Prints the object-store backend this cluster runs, decided the way `ma sandbox
 # sync` does (_resolve_object_store): the objectstore Service's selector, which
 # survives a Pod deletion; else whichever backend Pod exists; else a legacy
@@ -832,8 +934,10 @@ if [ -n "$local_images" ]; then
   while IFS= read -r line; do
     [ -n "$line" ] && local_images_arr+=("$line")
   done <<< "$local_images"
-  k3d image import "${local_images_arr[@]}" -c "$CLUSTER_NAME"
-  printf '%s\n' "${local_images_arr[@]}" | sed 's/^/[recover]   imported: /'
+  for img in "${local_images_arr[@]}"; do
+    log "  importing $img"
+    import_image "$img" || IMPORT_FAILED+=("$img")
+  done
 else
   log "  no local images found matching '*${LOCAL_IMAGE_PATTERN}*'."
 fi
@@ -1027,6 +1131,7 @@ else
     log "  stuck pods found but none reference ghcr.io — not an auto-fixable case here, leaving as-is."
   else
     log "  resolving and pulling ${#images_to_fix[@]} ghcr.io image(s) by $IMAGE_PLATFORM digest via host Docker"
+    imported_any=0
     for img in "${images_to_fix[@]}"; do
       base="${img%:*}"
       log "    inspecting $img"
@@ -1036,19 +1141,29 @@ else
         continue
       fi
       log "    $IMAGE_PLATFORM digest: $digest"
-      docker pull "${base}@${digest}" >/dev/null
-      docker tag "${base}@${digest}" "$img"
+      if ! { docker pull "${base}@${digest}" >/dev/null && docker tag "${base}@${digest}" "$img"; }; then
+        log "    WARNING — could not pull ${base}@${digest}, skipping."
+        IMPORT_FAILED+=("$img")
+        continue
+      fi
+      if import_image "$img"; then
+        imported_any=1
+      else
+        IMPORT_FAILED+=("$img")
+      fi
     done
-    log "  importing fixed image(s) into k3d cluster '$CLUSTER_NAME'"
-    k3d image import "${images_to_fix[@]}" -c "$CLUSTER_NAME"
-    log "  deleting stuck pods so they are recreated against the now-local image"
-    for entry in "${bad_pods[@]}"; do
-      ns="${entry%%/*}"
-      pod="${entry#*/}"
-      kubectl delete pod "$pod" -n "$ns" --ignore-not-found >/dev/null 2>&1 || true
-    done
-    log "  waiting 15s for replacement pods to be scheduled"
-    sleep 15
+    if [ "$imported_any" -eq 1 ]; then
+      log "  deleting stuck pods so they are recreated against the now-local image"
+      for entry in "${bad_pods[@]}"; do
+        ns="${entry%%/*}"
+        pod="${entry#*/}"
+        kubectl delete pod "$pod" -n "$ns" --ignore-not-found >/dev/null 2>&1 || true
+      done
+      log "  waiting 15s for replacement pods to be scheduled"
+      sleep 15
+    else
+      log "  no image reached the nodes — leaving the stuck pods as they are."
+    fi
   fi
 fi
 
@@ -1060,6 +1175,7 @@ fi
 step "checking cached ghcr.io :main app images against the registry (gotcha #36)"
 refresh_deploys=()
 refresh_images=()
+refresh_cfgs=()
 checked=0
 for d in "${APP_DEPLOYMENTS[@]}"; do
   img="$(kubectl get deployment "$d" -n "$NAMESPACE" -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null || true)"
@@ -1104,6 +1220,7 @@ for d in "${APP_DEPLOYMENTS[@]}"; do
   elif docker pull "${base}@${digest}" >/dev/null && docker tag "${base}@${digest}" "$img"; then
     refresh_deploys+=("$d")
     refresh_images+=("$img")
+    refresh_cfgs+=("$remote_cfg")
   else
     log "  WARNING — could not pull ${base}@${digest}."
     STALE_IMAGES+=("$d: $img")
@@ -1114,23 +1231,30 @@ if [ "$checked" -eq 0 ]; then
 fi
 if [ "${#refresh_images[@]}" -gt 0 ]; then
   log "  importing ${#refresh_images[@]} refreshed image(s) into k3d cluster '$CLUSTER_NAME'"
-  if k3d image import "${refresh_images[@]}" -c "$CLUSTER_NAME"; then
-    for d in "${refresh_deploys[@]}"; do
+  # Restart only what import_image saw arrive with the registry's config digest
+  # on every node; restarting on a no-op import would just rerun the stale image.
+  verified_deploys=()
+  i=0
+  while [ "$i" -lt "${#refresh_deploys[@]}" ]; do
+    d="${refresh_deploys[$i]}"
+    if import_image "${refresh_images[$i]}" "${refresh_cfgs[$i]}"; then
+      verified_deploys+=("$d")
+    else
+      log "  WARNING — $d keeps its stale image: the refreshed ${refresh_images[$i]} didn't reach every node."
+      STALE_IMAGES+=("$d: ${refresh_images[$i]}")
+    fi
+    i=$((i + 1))
+  done
+  if [ "${#verified_deploys[@]}" -gt 0 ]; then
+    for d in "${verified_deploys[@]}"; do
       kubectl rollout restart "deployment/$d" -n "$NAMESPACE" >/dev/null
     done
-    for d in "${refresh_deploys[@]}"; do
+    for d in "${verified_deploys[@]}"; do
       if kubectl rollout status "deployment/$d" -n "$NAMESPACE" --timeout=180s >/dev/null 2>&1; then
         log "  $d restarted on the refreshed image."
       else
         log "  WARNING — $d's rollout didn't finish within 180s; the final check lists its pods."
       fi
-    done
-  else
-    log "  WARNING — k3d image import failed; the stale images are still in use."
-    i=0
-    while [ "$i" -lt "${#refresh_deploys[@]}" ]; do
-      STALE_IMAGES+=("${refresh_deploys[$i]}: ${refresh_images[$i]}")
-      i=$((i + 1))
     done
   fi
 fi
@@ -1272,6 +1396,12 @@ if [ "${#STALE_IMAGES[@]}" -gt 0 ]; then
   if [ "$REFRESH_STALE_IMAGES" = "0" ]; then
     log "  Rerun without REFRESH_STALE_IMAGES=0 to refresh them."
   fi
+  problems=1
+fi
+if [ "${#IMPORT_FAILED[@]}" -gt 0 ]; then
+  log "FINISHED WITH PROBLEMS — images that didn't reach every k3d node (steps 6/10, gotcha #40):"
+  printf '%s\n' "${IMPORT_FAILED[@]}" | sed 's/^/[recover]   /'
+  log "  Check with: docker exec <node container> crictl inspecti <image>"
   problems=1
 fi
 if [ "$problems" -eq 1 ]; then
