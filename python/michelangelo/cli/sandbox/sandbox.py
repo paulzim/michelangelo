@@ -356,13 +356,40 @@ def run(ns: argparse.Namespace):
     raise ValueError(f"Unsupported action: {ns.action}")
 
 
+def _zscaler_ca_pem() -> Optional[Path]:
+    """Return the Zscaler root CA PEM to append to the k3d CA bundle, if any.
+
+    Reads ZSCALER_CA_PEM, else the default that
+    scripts/sandbox/recover-after-restart.sh also uses:
+    <repo>/../michelangelo-examples/.docker/zscaler-root-ca.pem. The default
+    only resolves when `ma` runs from a repo checkout, not an installed wheel.
+    """
+    import os
+
+    env = os.environ.get("ZSCALER_CA_PEM")
+    if env:
+        path = Path(env).expanduser()
+        if path.is_file():
+            return path
+        print(f"Warning: ZSCALER_CA_PEM={env} is not a file; ignoring it.")
+        return None
+    default = (
+        _dir.parents[3].parent
+        / "michelangelo-examples"
+        / ".docker"
+        / "zscaler-root-ca.pem"
+    )
+    return default if default.is_file() else None
+
+
 def _export_mac_ca_bundle() -> Optional[str]:
     """Export the Mac system keychain CA certs to a temp PEM file.
 
     k3s containerd does not inherit Docker Desktop's TLS trust store, so any
     corporate TLS proxy (e.g. Zscaler) breaks image pulls inside k3d. Mounting
     the Mac system CA bundle into k3d nodes at cluster-creation time gives
-    containerd the same trust roots as the Mac, including the proxy CA.
+    containerd the same trust roots as the Mac. The keychain export can lack
+    the Zscaler root itself, so the PEM from _zscaler_ca_pem() is appended.
 
     Returns the path to the temp PEM file, or None if export fails or the
     platform is not macOS.
@@ -390,15 +417,26 @@ def _export_mac_ca_bundle() -> Optional[str]:
                 "may fail behind a TLS-intercepting proxy (e.g. Zscaler)."
             )
             return None
-        tmp = tempfile.NamedTemporaryFile(
+        bundle = result.stdout
+        extra = _zscaler_ca_pem()
+        if extra:
+            bundle = bundle.rstrip("\n") + "\n" + extra.read_text()
+        with tempfile.NamedTemporaryFile(
             mode="w",
             suffix=".pem",
             prefix="k3d-ca-",
             delete=False,
-        )
-        tmp.write(result.stdout)
-        tmp.close()
+        ) as tmp:
+            tmp.write(bundle)
         print(f"Exported Mac system CA bundle → {tmp.name}")
+        if extra:
+            print(f"  Appended {extra}")
+        else:
+            print(
+                "  Warning: no Zscaler root CA found (set ZSCALER_CA_PEM). The "
+                "System keychain export can lack it, so image pulls inside k3d "
+                "may fail with x509 errors (CLAUDE.md gotcha #24)."
+            )
         return tmp.name
     except Exception as e:
         print(
@@ -3175,10 +3213,11 @@ def _setup_istio_with_gateway_api(context: Optional[str] = None):
 
 
 def _upload_demo_tars(demo_dir: Path):
-    """Upload .tar files from demo_dir to the MinIO default bucket.
+    """Upload .tar files from demo_dir to the object store's default bucket.
 
-    The Pipeline CRs reference s3://default/<name>.tar. MinIO is exposed on
-    host port 9091 with michelangeloadmin credentials. Uses the aws CLI if
+    The Pipeline CRs reference s3://default/<name>.tar. The object store
+    (SeaweedFS or MinIO) serves S3 on host port 9091 with michelangeloadmin
+    credentials. Uses the aws CLI if
     available, otherwise falls back to the mc CLI. Skips gracefully if
     neither is found.
     """
@@ -3193,11 +3232,16 @@ def _upload_demo_tars(demo_dir: Path):
     }
     for tar in tars:
         dest = f"s3://default/{tar.name}"
-        print(f"Uploading {tar.name} to MinIO ({dest})...")
+        print(f"Uploading {tar.name} to the object store ({dest})...")
         result = subprocess.run(
             [
-                "aws", "s3", "cp", str(tar), dest,
-                "--endpoint-url", minio_url,
+                "aws",
+                "s3",
+                "cp",
+                str(tar),
+                dest,
+                "--endpoint-url",
+                minio_url,
                 "--no-verify-ssl",
             ],
             capture_output=True,
@@ -3208,7 +3252,15 @@ def _upload_demo_tars(demo_dir: Path):
             print(f"  aws CLI failed: {result.stderr.strip()}")
             print("  Trying mc CLI...")
             subprocess.run(
-                ["mc", "alias", "set", "_demo_sandbox", minio_url, "michelangeloadmin", "michelangeloadmin"],
+                [
+                    "mc",
+                    "alias",
+                    "set",
+                    "_demo_sandbox",
+                    minio_url,
+                    "michelangeloadmin",
+                    "michelangeloadmin",
+                ],
                 capture_output=True,
             )
             result2 = subprocess.run(
@@ -3219,8 +3271,8 @@ def _upload_demo_tars(demo_dir: Path):
             if result2.returncode != 0:
                 print(f"  mc CLI also failed: {result2.stderr.strip()}")
                 print(
-                    f"  Upload {tar.name} manually via MinIO console at "
-                    "http://localhost:9090 (michelangeloadmin / michelangeloadmin) into the 'default' bucket."
+                    f"  Upload {tar.name} manually to s3://default/ via the S3 API "
+                    "at http://localhost:9091 (michelangeloadmin / michelangeloadmin)."
                 )
             else:
                 print(f"  Uploaded via mc: {tar.name}")
@@ -3232,9 +3284,9 @@ def _create_pipeline_demo_crs():
     """Create a pipeline demo for the sandbox cluster for demo purposes."""
     pipeline_demo_dir = _dir / "demo" / "pipeline"
 
-    # Upload pipeline tarballs to MinIO before applying CRs — the Pipeline CRs
-    # reference s3://default/<name>.tar and the controller will fail to start
-    # the workflow if the tar isn't present in object storage first.
+    # Upload pipeline tarballs to the object store before applying CRs. The
+    # Pipeline CRs reference s3://default/<name>.tar, and the controller fails
+    # to start the workflow if the tar isn't in object storage first.
     _upload_demo_tars(pipeline_demo_dir)
 
     for yaml_file in pipeline_demo_dir.glob("*.yaml"):
