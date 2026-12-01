@@ -10,7 +10,11 @@
 #
 # Nested mappings only (no lists). Keep tags non-numeric: `--set` types a
 # bare number like 20261014 as an integer.
+#
+# Example: pin a locally built controllermgr (CLAUDE.md gotcha #16). Replace
+# the tag with one you've built and that `docker images` lists; a tag that
+# doesn't exist leaves the Deployment in ImagePullBackOff.
 images:
   controllermgr:
     repository: michelangelo-controllermgr-local
-    tag: tritonfix
+    tag: my-build

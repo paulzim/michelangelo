@@ -5,10 +5,10 @@
 #
 # SCOPE: this is a *restart* recovery script — it assumes the k3d cluster and
 # its volumes already exist (you ran `ma sandbox stop` then `ma sandbox
-# start`, or the Mac itself rebooted). It does NOT perform the full Zscaler CA
-# setup a fresh `ma sandbox delete` + `create` needs (see the
-# `sandbox_zscaler_ca_fixes` note) — it only repairs the k3d CA bind-mount
-# source file when macOS has garbage-collected it (step 1).
+# start`, or the Mac itself rebooted). The k3d CA bundle (System keychain plus
+# the Zscaler root) is written by `ma sandbox create` itself
+# (_export_mac_ca_bundle); this script only rebuilds its bind-mount source file
+# when macOS has garbage-collected it (step 1).
 #
 # Steps (see CLAUDE.md "Sandbox install gotchas" for the full writeup of each):
 #   1. Node containers: rebuild the k3d CA bind-mount source in $TMPDIR if a
@@ -42,10 +42,10 @@
 #      containerd image store, gotcha #40), then a per-node crictl check that
 #      the expected image config digest arrived.
 #   7. Delete app Deployments carrying a kubectl field-manager lock (e.g. from
-#      `kubectl set image`) so Helm's server-side apply can't conflict
-#      (gotcha #12). A failed upgrade would also mark the release "failed" and
-#      push every later sync into a full reinstall (gotcha #29). Skipped with
-#      SKIP_SYNC=1.
+#      `kubectl set image`), so Helm owns their fields again (gotcha #12).
+#      Since upstream #2344, sync's Helm 4 upgrade passes --force-conflicts and
+#      upgrades a failed release in place, so this is a safety net for older
+#      sync code and Helm 3. Skipped with SKIP_SYNC=1.
 #   8. `ma sandbox sync` (gotcha #8), passing values-local.yaml (gitignored;
 #      copy values-local.example.yaml) as `--set` flags so custom images apply
 #      inside sync's own helm call on both the upgrade and reinstall paths.
@@ -1287,8 +1287,8 @@ fi
 # envFrom. `ma sandbox create` writes it, and since upstream #2314 so does sync,
 # copying object-storage-credentials. A SKIP_SYNC=1 run never syncs, and on a
 # minio cluster the server reads minio-credentials instead, so the two can
-# diverge. Only the two credential keys are synced; REGISTRY_NAMESPACE and the
-# rest are left alone.
+# diverge. Only the two credential keys are synced; the other keys are left
+# alone.
 step "checking michelangelo-config S3 credentials against the $OBJECT_STORE object store's (gotcha #38)"
 store_creds_out="$(store_creds)"
 store_user="$(printf '%s\n' "$store_creds_out" | sed -n 1p)"
