@@ -13,7 +13,7 @@ tags: [community, year-in-review, events]
 
 Publishing a repository is a milestone. Building an open-source project is an ongoing collaboration. In 2026, Michelangelo AI, the machine learning platform Uber has relied on since 2016, got both: it went open source, gained places for developers to gather, and kept growing as a platform that brings machine learning workflows together.
 
-Along the way there were releases to ship, technical problems to solve, and people to meet. There were also remote-control cars… but we'll get to those.
+Along the way, there were releases to ship, technical challenges to tackle, and opportunities to meet the people excited about building with us.  There were also remote-control cars… but we'll get to those.
 
 <!-- truncate -->
 
@@ -23,7 +23,7 @@ As the year draws to a close, here's a look back at the work, conversations, and
 
 The public milestones arrived in March, but the work began well before them.
 
-In the first months of the year, the team got parts of Uber's internal machine learning platform ready for life outside Uber: a foundation that developers could understand, adapt, and run in their own environments. That included durable metadata storage, which keeps run history around after the Kubernetes objects that produced it are gone.
+In the first months of the year, the team got parts of Uber's internal machine learning platform ready for life beyond Uber by providing a foundation that developers could understand, adapt, and run in their own environments. That included durable metadata storage, which keeps run history around after the Kubernetes objects that produced it are gone.
 
 The motivation was straightforward. Building machine learning systems takes much more than training a model. Teams have to connect data preparation, training, evaluation, deployment, and the infrastructure behind each step. Excellent tools exist throughout that ecosystem, but making them work together is still a substantial engineering task. Michelangelo AI's open-source direction centers on a shared, extensible foundation for the machine learning lifecycle, so that every team doesn't have to assemble the same infrastructure from scratch.
 
@@ -82,7 +82,7 @@ While those talks were happening, development continued across the platform. Sev
 
 ## From model workflows to model cars: KubeCon North America
 
-The year's conference journey culminated at KubeCon North America in November, where Uber offered two very different ways to engage. At the **Activation Zone**, attendees could race remote-control cars against an autonomous model car: a playful, hands-on encounter with machine learning and a welcome change of pace from slides and architecture diagrams. At the **Demo Booth**, visitors could take a closer look at Michelangelo AI itself, explore the platform in detail, and talk with the team.
+The year's conference journey culminated at KubeCon North America in November, where Uber offered two very different ways to engage. At the **Activation Zone**, attendees could race remote-control cars. At the **Demo Booth**, visitors could take a closer look at Michelangelo AI itself, explore the platform in detail, and talk with the team behind the project.
 
 ![Attendees gathered around a model road track under a large Uber sign at Uber's Activation Zone on the KubeCon North America 2026 show floor](./kubecon-north-america-2026-uber-activation-zone.jpg)
 *Uber's Activation Zone at KubeCon North America 2026*
@@ -102,8 +102,9 @@ To everyone who contributed code, tested an installation, asked a question, shar
 
 Open source grows through many kinds of participation. A documentation fix helps the next developer get started. A thoughtful question can expose an assumption. A bug report makes the platform better for everyone who follows.
 
-As we head into 2027, the invitation stays open:
+As we head into 2027, the invitation stays open and we're excited to see what's next!
 
+- Check out the [Michelangelo AI open source repo](https://github.com/michelangelo-ai/michelangelo/).
 - Try Michelangelo AI on your laptop with the [sandbox setup guide](/docs/getting-started/sandbox-setup).
 - Pick up a [good first issue](https://github.com/michelangelo-ai/michelangelo/labels/good%20first%20issue) or read the [contributing guide](/docs/contributing).
 - Say hello on [Slack](https://join.slack.com/t/michelangelo-ai/shared_invite/zt-4aja31p6t-_Yl_lWizcMxs8FFC4evZzQ) or in [GitHub Discussions](https://github.com/michelangelo-ai/michelangelo/discussions).
