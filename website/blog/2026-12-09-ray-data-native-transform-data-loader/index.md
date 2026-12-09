@@ -259,7 +259,7 @@ Moving feature preprocessing and data loading to Ray Data removed two of the las
 
 Next, we plan to upgrade to the latest Ray Data release for upstream performance and memory improvements, evaluate aggregation performance on larger datasets, explore autoscaling so that Ray Data resources follow workload demand, and try Ray Data's asynchronous execution features.
 
-For how these components fit into training Uber Eats recommendation models end to end, see our companion post, PyTorch-Native Feature Transformation and Training Framework for Uber Eats Recommendation. Michelangelo is open source, and you can learn more and contribute at [michelangelo-ai.org](https://michelangelo-ai.org/).
+For how these components fit into training Uber Eats recommendation models end to end, see our companion post, [PyTorch-Native Feature Transformation and Training Framework for Uber Eats Recommendation](/blog/pytorch-native-recommendation-training). Michelangelo is open source, and you can learn more and contribute at [michelangelo-ai.org](https://michelangelo-ai.org/).
 
 ---
 
