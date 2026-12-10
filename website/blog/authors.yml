@@ -7,12 +7,12 @@ michelangelo-team:
 # DRAFT placeholders: names come from the post bylines. Every contributor gets an author page (page: true), so /blog/authors links each author. Titles, links and headshots are pending from the authors (Ke Chen's headshot has arrived).
 ke-chen:
   name: Ke Chen
-  title: Uber Engineering Manager
+  title: Engineering Manager, Uber
   image_url: /img/authors/ke-chen.jpg
   page: true
 arushi-arora:
   name: Arushi Arora
-  title: Software Engineer
+  title: Software Engineer, Uber
   image_url: /img/authors/arushi-arora.jpg
   page: true
   description: "Arushi Arora is a Software Engineer on Uber’s AI Platform team, working on large-scale distributed training infrastructure. Her work focuses on optimizing data loading and training systems, and leveraging modern hardware to improve performance and reliability at scale."
