@@ -4,8 +4,9 @@ michelangelo-team:
   url: https://github.com/michelangelo-ai
   image_url: https://github.com/michelangelo-ai.png
 
-# DRAFT placeholders: names come from the post bylines. Title, link and headshot are pending from the authors.
+# DRAFT placeholders: names come from the post bylines. Titles, links and headshots are pending from the authors (Ke Chen's headshot has arrived).
 ke-chen:
   name: Ke Chen
+  image_url: /img/authors/ke-chen.jpg
 arushi-arora:
   name: Arushi Arora
