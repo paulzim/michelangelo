@@ -163,7 +163,7 @@ Figure 8: Activation Checkpointing Example
 
 - **Hybrid sharding with FSDP2 or DeepSpeed** shards parameters, gradients, and optimizer states within a node, using all-gather and reduce-scatter over NVLink. Across nodes, it replicates the sharded model and all-reduces gradients over RDMA. This keeps the heaviest communication on the fastest interconnect. We illustrate this process in Figure 9\.
 
-![Hybrid sharding across two hosts with eight GPUs each. Within each host, parameters, gradients, and optimizer states are sharded across the GPUs, connected over NVLink. The second host holds a replica of the same layout, linked to the first for inter-node replication.](./hybrid-sharding.png)
+![Hybrid sharding across two hosts with eight GPUs each. Within each host, parameters, gradients, and optimizer states are sharded across the GPUs, connected over NVLink. The second host holds a replica of the same layout, linked to the first for inter-node replication. A note under the diagram says P, G, and O stand for parameters, gradients, and optimizer states.](./hybrid-sharding.png)
 
 *Figure 9: Hybrid sharding. Parameters (P), gradients (G), and optimizer states (O) are sharded within a node and replicated across nodes.*
 
