@@ -11,7 +11,7 @@ tags: [community, year-in-review, events]
 
 ![Illustration of a hand painting the number 2026 with a brush on a cracked fresco wall](./michelangelo-ai-2026-year-in-review.jpg)
 
-Publishing a repository is a milestone. Building an open-source project is an ongoing collaboration. In 2026, Michelangelo AI, the machine learning platform Uber has relied on since 2016, got both: it went open source, gained places for developers to gather, and kept growing as a platform that brings machine learning workflows together.
+Publishing a repository is a milestone. Building an open-source project is an ongoing collaboration. For Michelangelo AI, the end-to-end, Kubernetes-native platform for building, training, evaluating, and serving ML models, 2026 brought both. We opened the doors to the public, creating spaces for developers to connect, and steadily improved the platform that brings machine learning workflows together.
 
 Along the way, there were releases to ship, technical challenges to tackle, and opportunities to meet the people excited about building with us.  There were also remote-control cars… but we'll get to those.
 
@@ -92,7 +92,12 @@ On November 11, Viv Keswani took Michelangelo AI to the KubeCon main stage with 
 ![Viv Keswani speaking at a podium on the KubeCon North America 2026 main stage, next to a giant slide reading Built on Kubernetes. Proven at Uber Scale. Now Open Source.](./kubecon-north-america-2026-viv-keswani-keynote.jpg)
 *Viv Keswani presenting a keynote on Michelangelo AI at KubeCon North America 2026*
 
-From the repository's public debut in March to that November spotlight, the project gained releases, capabilities, community spaces, and new contributors. There was more to demonstrate, and more ways for others to take part.
+From the repository’s public debut in March to that November spotlight, the project had gained releases, capabilities, community spaces, and new contributors. As of the writing of this article, Michelangelo AI had 12 releases (v0.3.0 → v0.13.0), got 279 stars, and had 33 forks. In fact, the [Linux Foundation LFX Insights wrap-up for Michelangelo AI in 2026](https://insights.linuxfoundation.org/wrapped/michelangelo-ai) noted several metrics, including:
+
+* 76 active contributors, including 48 first-timers
+* 1,042 commits
+* 1,132 PRs merged
+* 56,593 lines of code added
 
 ## The next chapter is ours to build
 
@@ -102,7 +107,7 @@ To everyone who contributed code, tested an installation, asked a question, shar
 
 Open source grows through many kinds of participation. A documentation fix helps the next developer get started. A thoughtful question can expose an assumption. A bug report makes the platform better for everyone who follows.
 
-As we head into 2027, the invitation stays open and we're excited to see what's next!
+As we head into 2027, the invitation remains open and we’re excited to see what’s next. Uber foundation model work offers some concrete starting points for collaboration. Teams from various business surfaces could contribute public benchmarks to Michelangelo’s evaluation framework so developers can compare models against the same baselines, using the same data splits and metrics. Another candidate is a standalone semantic ID (SID) tokenizer that converts embeddings into compact codes and packages the codebook with the model, so training and serving use the same mapping.
 
 - Check out the [Michelangelo AI open source repo](https://github.com/michelangelo-ai/michelangelo/).
 - Try Michelangelo AI on your laptop with the [sandbox setup guide](/docs/getting-started/sandbox-setup).
