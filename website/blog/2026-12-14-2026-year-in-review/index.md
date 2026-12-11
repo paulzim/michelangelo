@@ -109,6 +109,8 @@ Open source grows through many kinds of participation. A documentation fix helps
 
 As we head into 2027, the invitation remains open and we’re excited to see what’s next. Uber foundation model work offers some concrete starting points for collaboration. Teams from various business surfaces could contribute public benchmarks to Michelangelo’s evaluation framework so developers can compare models against the same baselines, using the same data splits and metrics. Another candidate is a standalone semantic ID (SID) tokenizer that converts embeddings into compact codes and packages the codebook with the model, so training and serving use the same mapping.
 
+Interested in any of this? You don't have to start with a big contribution. Here are some simple first steps:
+
 - Check out the [Michelangelo AI open source repo](https://github.com/michelangelo-ai/michelangelo/).
 - Try Michelangelo AI on your laptop with the [sandbox setup guide](/docs/getting-started/sandbox-setup).
 - Pick up a [good first issue](https://github.com/michelangelo-ai/michelangelo/labels/good%20first%20issue) or read the [contributing guide](/docs/contributing).
