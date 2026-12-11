@@ -10,6 +10,9 @@ ke-chen:
   title: Engineering Manager, Uber
   image_url: /img/authors/ke-chen.jpg
   page: true
+  description: "Ke Chen is a Staff Software Engineer/Tech Lead on Uber’s AI Platform team, working on large-scale distributed feature transformation and training infrastructure. His work focuses on building and optimizing the highly scalable data and training systems that power machine learning models across Uber."
+  socials:
+    linkedin: ke-chen-tsinghua
 arushi-arora:
   name: Arushi Arora
   title: Software Engineer, Uber
