@@ -23,7 +23,7 @@ As the year draws to a close, here's a look back at the work, conversations, and
 
 The public milestones arrived in March, but the work began well before them.
 
-In the first months of the year, the team got parts of Uber's internal machine learning platform ready for life beyond Uber by providing a foundation that developers could understand, adapt, and run in their own environments. That included durable metadata storage, which keeps run history around after the Kubernetes objects that produced it are gone.
+During the opening months of the year, the team worked to prepare elements of Uber’s internal machine learning platform for life beyond Uber. Michelangelo AI isn't a separate product or a from-scratch rewrite. It is the core of the platform Uber runs, starting with its Kubernetes-native control plane, moved out of Uber's internal codebase and into the open, with the parts that depend on Uber's internal systems replaced by pluggable interfaces. Uber is also bringing the open-source components back into its own platform, one at a time, with the goal of Uber and the community running the same core. The aim was a foundation that developers could understand, adapt, and run in their own environments.
 
 The motivation was straightforward. Building machine learning systems takes much more than training a model. Teams have to connect data preparation, training, evaluation, deployment, and the infrastructure behind each step. Excellent tools exist throughout that ecosystem, but making them work together is still a substantial engineering task. Michelangelo AI's open-source direction centers on a shared, extensible foundation for the machine learning lifecycle, so that every team doesn't have to assemble the same infrastructure from scratch.
 
@@ -50,9 +50,11 @@ Behind the scenes, release automation took shape too. Nightly builds, release ca
 
 The platform's foundations grew alongside the release process. Deleting a pipeline now cancels and cleans up its runs and related work. [Model packaging and publishing](/docs/user-guides/train-and-deploy-models/push-models-and-artifacts) connect training output to the next step in a workflow.
 
-On August 6, another milestone arrived: [the first pull request from an external contributor beyond the project's partners was merged](https://github.com/michelangelo-ai/michelangelo/pull/1609). Fittingly, it fixed the CI checks for pull requests opened from forks, which smoothed the way for every outside contributor who followed.
+On July 30, another milestone arrived: the first pull request from an external contributor beyond the project's partners was merged. [Gabriel Prado](https://github.com/Capiru) found Michelangelo AI through his own side projects; he was curious how a package for running an ML platform worked in practice. His [first merged pull request](https://github.com/michelangelo-ai/michelangelo/pull/1605) fixed how Ray tasks choose their Kubernetes namespace. When it ran into CI checks that failed for pull requests from forks, he [fixed those as well](https://github.com/michelangelo-ai/michelangelo/pull/1609), smoothing the way for every outside contributor who followed.
 
 That deserves a celebration of its own. It's a reminder that the project's future doesn't have to be written by its original team alone.
+
+Partners helped shape the platform, too. [Grab](https://www.grab.com/sg/)'s ML platform team uses Michelangelo AI to orchestrate and run ML pipelines, and in 2026 its engineers had more than 30 pull requests merged across the pipeline, trigger, and storage components. They also proposed [declarative pipelines](https://github.com/michelangelo-ai/enhancements/pull/24) through the project's RFC process and volunteered to build them. We'd love to welcome more partners like Grab. If your organization wants a hand in where Michelangelo AI goes next, [add it to our adopters list](https://github.com/michelangelo-ai/michelangelo/blob/main/ADOPTERS.md), bring a proposal to the [enhancements repository](https://github.com/michelangelo-ai/enhancements), or say hello on [Slack](https://join.slack.com/t/michelangelo-ai/shared_invite/zt-4aja31p6t-_Yl_lWizcMxs8FFC4evZzQ).
 
 ## Taking the conversation on the road: Ray Summit, KCD, WeAreDevelopers
 
