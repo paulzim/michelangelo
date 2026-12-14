@@ -54,8 +54,12 @@
 #      michelangelo MySQL database (gotcha #37); with SKIP_SYNC=1 this step
 #      only restarts the app Deployments instead, keeping the data.
 #   9. Poll until pods leave Pending/ContainerCreating.
-#  10. Auto-fix ghcr.io images stuck in ImagePullBackOff via host-Docker
-#      digest pulls + `k3d image import` (gotchas #24-27/#29).
+#  10. Reconcile images across nodes: copy every image a live pod uses from a
+#      node that has it to the nodes that lack it, node to node with no
+#      registry access, so a pod rescheduled after a node loss still finds its
+#      image (gotchas #39/#41). Then auto-fix ghcr.io images stuck in
+#      ImagePullBackOff via host-Docker digest pulls + `k3d image import`
+#      (gotchas #24-27/#29).
 #  11. Refresh cached ghcr.io `:main` app images that are behind the registry,
 #      compared by image config digest, then restart their Deployments
 #      (gotcha #36). Nodes never refresh a cached `:main` on their own. Only
@@ -93,6 +97,11 @@
 #   REFRESH_STALE_IMAGES — 0 = only report stale ghcr.io :main app images in step 11 (default: 1).
 #                          A fresh :main can be ahead of this checkout's chart if the fork
 #                          hasn't synced upstream lately.
+#   COPY_NODE_IMAGES     — 0 = only report images that are on some nodes but not others in
+#                          step 10, don't copy them (default: 1)
+#   NODE_COPY_MAX_GB     — step 10 won't copy an image bigger than this many GB between nodes
+#                          (it needs about that much free disk on the Mac for a moment);
+#                          0 = no limit (default: 4)
 #   NODE_READY_TIMEOUT   — seconds to wait for nodes Ready+stable (default: 300)
 #   NODE_STABLE_SECS     — seconds nodes must stay Ready (default: 90). If this run started or
 #                          restarted a node container, only time this run observed counts.
@@ -110,7 +119,7 @@
 #       backends' Pods present, mysql/object-store pod stuck terminating, sync's helm step
 #       failed, or SKIP_SYNC=1 with app Deployments missing
 #   2 = completed, but some pods are still unhealthy, app images still stale, or an image
-#       import didn't reach every node (listed at the end)
+#       import or node-to-node copy didn't reach every node (listed at the end)
 
 set -euo pipefail
 
@@ -140,6 +149,11 @@ NODE_READY_TIMEOUT="${NODE_READY_TIMEOUT:-300}"
 NODE_STABLE_SECS="${NODE_STABLE_SECS:-90}"
 NODE_RESTART_AFTER="${NODE_RESTART_AFTER:-60}"
 REFRESH_STALE_IMAGES="${REFRESH_STALE_IMAGES:-1}"
+COPY_NODE_IMAGES="${COPY_NODE_IMAGES:-1}"
+NODE_COPY_MAX_GB="${NODE_COPY_MAX_GB:-4}"
+case "$NODE_COPY_MAX_GB" in
+  '' | *[!0-9]*) echo "[recover] ERROR — NODE_COPY_MAX_GB must be a whole number of GB (0 = no limit), got '$NODE_COPY_MAX_GB'" >&2; exit 1 ;;
+esac
 SKIP_SYNC="${SKIP_SYNC:-0}"
 DATA_NODE="${DATA_NODE:-}"
 
@@ -152,6 +166,10 @@ TOTAL_STEPS=16
 STALE_IMAGES=()
 # Images from steps 6 and 10 that didn't reach every node (step 11's go to STALE_IMAGES).
 IMPORT_FAILED=()
+# Images step 10 copied between nodes, one per line (see node_copied).
+NODE_COPIED_LIST=""
+# How to run `ctr` inside a k3s node container.
+CTR_NODE=(ctr --address /run/k3s/containerd/containerd.sock --namespace k8s.io)
 STEP=0
 # Set in step 5 from the backend the cluster runs: seaweedfs or minio.
 OBJECT_STORE=""
@@ -628,6 +646,220 @@ import_image() {
   log "    $img$short is on every node."
 }
 
+# Prints a node container's short name: k3d-<cluster>-agent-0 -> agent-0.
+short_node() { echo "${1#k3d-${CLUSTER_NAME}-}"; }
+
+# Prints the images the live pods use (init containers included; Succeeded and
+# Failed pods are left out, since nothing will run them again), one per line.
+live_pod_images() {
+  kubectl get pods --all-namespaces \
+    '--field-selector=status.phase!=Succeeded,status.phase!=Failed' \
+    -o jsonpath='{range .items[*]}{range .spec.initContainers[*]}{.image}{"\n"}{end}{range .spec.containers[*]}{.image}{"\n"}{end}{end}' \
+    2>/dev/null | awk 'NF' | sort -u || true
+}
+
+# Prints "<config digest>|<size in bytes>|<names>" for IMG in node container $1's
+# containerd store, or nothing if the node doesn't have it. <names> are the
+# fully qualified tags it is stored under (its digest refs if it has no tag,
+# as with a pod that pins `image@sha256:...`). `crictl` resolves a short name
+# like busybox:latest, but `ctr` doesn't: it wants docker.io/library/busybox:latest.
+node_image_info() {
+  docker exec "$1" crictl inspecti -o json "$2" 2>/dev/null | python3 -c '
+import json, sys
+try:
+    s = json.load(sys.stdin)["status"]
+    names = list(s.get("repoTags") or []) or list(s.get("repoDigests") or [])
+    print("%s|%s|%s" % (s["id"], s.get("size", ""), " ".join(names)))
+except Exception:
+    pass
+' || true
+}
+
+# Succeeds if step 10's reconcile_node_images copied IMG ($1) between nodes.
+node_copied() {
+  case $'\n'"$NODE_COPIED_LIST" in
+    *$'\n'"$1"$'\n'*) return 0 ;;
+  esac
+  return 1
+}
+
+# Copies IMG ($1) from node container $2 to node container $3 without touching
+# a registry (CLAUDE.md gotcha #41): `ctr images export` of one platform inside
+# $2, `docker cp` through a temp dir on the host, `ctr images import` inside $3.
+# $4 is the space-separated names to export (from node_image_info), $5 the
+# config digest $3 must report afterwards. Returns 1 if any step fails or the
+# digest doesn't match: ctr can exit 0 yet import nothing, so the check is the
+# real result, like import_image's.
+copy_image_between_nodes() {
+  local img="$1" src="$2" dst="$3" names="$4" want="$5"
+  local tmp ctr_tar="/tmp/recover-node-copy.tar" out rc=0 got seen
+  tmp="$(mktemp -d "${TMPDIR:-/tmp}/recover-node-copy.XXXXXX")" || return 1
+  # $names is deliberately unquoted: a list of refs, one argument each.
+  # shellcheck disable=SC2086
+  out="$({
+    docker exec "$src" "${CTR_NODE[@]}" images export --platform "$IMAGE_PLATFORM" "$ctr_tar" $names \
+      && docker cp "$src:$ctr_tar" "$tmp/image.tar" \
+      && docker cp "$tmp/image.tar" "$dst:$ctr_tar" \
+      && docker exec "$dst" "${CTR_NODE[@]}" images import "$ctr_tar"
+  } 2>&1)" || rc=$?
+  docker exec "$src" rm -f "$ctr_tar" >/dev/null 2>&1 || true
+  docker exec "$dst" rm -f "$ctr_tar" >/dev/null 2>&1 || true
+  rm -rf "$tmp"
+  if [ "$rc" -ne 0 ]; then
+    log "    WARNING — copying $img from $(short_node "$src") to $(short_node "$dst") failed (exit $rc):"
+    printf '%s\n' "$out" | tail -5 | sed 's/^/[recover]       /'
+    return 1
+  fi
+  got="$(node_config_digest "$dst" "$img")"
+  if [ "$got" != "$want" ]; then
+    seen="nothing"
+    if [ -n "$got" ]; then
+      seen="${got:7:12}"
+    fi
+    log "    WARNING — $img didn't arrive on $(short_node "$dst"): ctr said it imported, but crictl finds $seen there (expected ${want:7:12})."
+    printf '%s\n' "$out" | tail -5 | sed 's/^/[recover]       /'
+    return 1
+  fi
+  log "    $img (${want:7:12}) copied $(short_node "$src") -> $(short_node "$dst") and verified."
+}
+
+# Step 10, first half. A pod that lands on a node without its image goes into
+# ImagePullBackOff when the nodes can't pull (gotchas #25/#41), and the usual
+# way to land there is a node outage: agent-0 dies, its pods are evicted, and
+# they reschedule onto a server-0 that never had their images. So for every
+# image a live pod uses, if some nodes have it and others don't, copy it over
+# from a node that has it. Never overwrites: an image whose copies differ
+# between nodes (a mutable tag pulled at different times) is left alone, and
+# so is one that's on no node (the registry pull path in step 10's second half
+# and step 11 deals with those). Images over NODE_COPY_MAX_GB are skipped.
+# With COPY_NODE_IMAGES=0 it only reports. Anything left unrepaired goes into
+# IMPORT_FAILED; images it copied go into NODE_COPIED_LIST.
+reconcile_node_images() {
+  local n img line info d rest i src dst size mb size_txt lack_names bad
+  local up=() imgs=() holders=() h_digest=() h_size=() h_names=() lacking=()
+  local compared=0 copied=0 drifted=0 failed=0 absent=0 drift
+  NODE_COPIED_LIST=""
+  for n in "${NODE_CONTAINERS[@]}"; do
+    if docker exec "$n" crictl images -q >/dev/null 2>&1; then
+      up+=("$n")
+    else
+      log "  WARNING — containerd in $(short_node "$n") doesn't answer, so it's left out of the image comparison."
+    fi
+  done
+  if [ "${#up[@]}" -lt 2 ]; then
+    log "  fewer than two nodes with a live containerd — nothing to compare."
+    return 0
+  fi
+  while IFS= read -r line; do
+    [ -n "$line" ] && imgs+=("$line")
+  done < <(live_pod_images)
+  if [ "${#imgs[@]}" -eq 0 ]; then
+    log "  no live pod images found — nothing to compare."
+    return 0
+  fi
+  for img in "${imgs[@]}"; do
+    holders=(); h_digest=(); h_size=(); h_names=(); lacking=()
+    for n in "${up[@]}"; do
+      info="$(node_image_info "$n" "$img")"
+      if [ -z "$info" ]; then
+        lacking+=("$n")
+      else
+        d="${info%%|*}"
+        rest="${info#*|}"
+        holders+=("$n")
+        h_digest+=("$d")
+        h_size+=("${rest%%|*}")
+        h_names+=("${rest#*|}")
+      fi
+    done
+    if [ "${#holders[@]}" -eq 0 ]; then
+      absent=$((absent + 1))
+      continue
+    fi
+    compared=$((compared + 1))
+    drift=0
+    i=1
+    while [ "$i" -lt "${#holders[@]}" ]; do
+      if [ "${h_digest[$i]}" != "${h_digest[0]}" ]; then
+        drift=1
+      fi
+      i=$((i + 1))
+    done
+    if [ "$drift" -eq 1 ]; then
+      drifted=$((drifted + 1))
+      info=""
+      i=0
+      while [ "$i" -lt "${#holders[@]}" ]; do
+        info="$info $(short_node "${holders[$i]}") (${h_digest[$i]:7:12})"
+        i=$((i + 1))
+      done
+      log "  NOTE — $img differs between nodes:$info. Left alone: a mutable tag pulled at different times (step 11 checks the :main app images against the registry)."
+      if [ "${#lacking[@]}" -gt 0 ]; then
+        lack_names=""
+        for n in "${lacking[@]}"; do lack_names="$lack_names $(short_node "$n")"; done
+        log "  WARNING — $img is also missing on$lack_names, and with differing copies there's no telling which to copy. Copy one by hand (CLAUDE.md gotcha #41)."
+        IMPORT_FAILED+=("$img")
+        failed=$((failed + 1))
+      fi
+      continue
+    fi
+    if [ "${#lacking[@]}" -eq 0 ]; then
+      continue
+    fi
+    src="${holders[0]}"
+    size="${h_size[0]}"
+    lack_names=""
+    for n in "${lacking[@]}"; do lack_names="$lack_names $(short_node "$n")"; done
+    mb=""
+    size_txt="size unknown"
+    case "$size" in
+      '' | *[!0-9]*) ;;
+      *)
+        mb=$((size / 1048576))
+        size_txt="${mb} MB"
+        if [ "$mb" -eq 0 ]; then
+          size_txt="<1 MB"
+        fi
+        ;;
+    esac
+    if [ -z "${h_names[0]}" ]; then
+      log "  WARNING — $img is on $(short_node "$src") but missing on$lack_names, and the node lists no name to export it by. Copy it by hand (CLAUDE.md gotcha #41)."
+      IMPORT_FAILED+=("$img")
+      failed=$((failed + 1))
+      continue
+    fi
+    if [ "$COPY_NODE_IMAGES" != "1" ]; then
+      log "  $img (${size_txt}) is on $(short_node "$src") but missing on$lack_names; COPY_NODE_IMAGES=$COPY_NODE_IMAGES, so not copying."
+      IMPORT_FAILED+=("$img")
+      failed=$((failed + 1))
+      continue
+    fi
+    if [ "$NODE_COPY_MAX_GB" -gt 0 ] && [ -n "$mb" ] && [ "$mb" -gt $((NODE_COPY_MAX_GB * 1024)) ]; then
+      log "  SKIPPING $img: ${mb} MB is over NODE_COPY_MAX_GB=$NODE_COPY_MAX_GB. It's on $(short_node "$src") but missing on$lack_names. Raise the limit (it needs about that much free disk on the Mac for a moment) or copy it by hand (CLAUDE.md gotcha #41)."
+      IMPORT_FAILED+=("$img")
+      failed=$((failed + 1))
+      continue
+    fi
+    bad=0
+    for dst in "${lacking[@]}"; do
+      log "  $img (${size_txt}) is missing on $(short_node "$dst") — copying it from $(short_node "$src")"
+      if copy_image_between_nodes "$img" "$src" "$dst" "${h_names[0]}" "${h_digest[0]}"; then
+        copied=$((copied + 1))
+        if ! node_copied "$img"; then
+          NODE_COPIED_LIST="${NODE_COPIED_LIST}${img}"$'\n'
+        fi
+      else
+        bad=1
+      fi
+    done
+    if [ "$bad" -eq 1 ]; then
+      IMPORT_FAILED+=("$img")
+      failed=$((failed + 1))
+    fi
+  done
+  log "  compared ${compared} live-pod image(s) across ${#up[@]} nodes: ${copied} node copy(ies) made, ${drifted} differ between nodes (left alone), ${failed} not repaired; ${absent} more on no node at all."
+}
+
 # Prints the object-store backend this cluster runs, decided the way `ma sandbox
 # sync` does (_resolve_object_store): the objectstore Service's selector, which
 # survives a Pod deletion; else whichever backend Pod exists; else a legacy
@@ -1096,9 +1328,10 @@ while true; do
 done
 
 # ---------------------------------------------------------------------------
-# 10. ghcr.io image-pull failures
+# 10. Image reconcile across nodes + ghcr.io image-pull failures
 # ---------------------------------------------------------------------------
-step "checking for ghcr.io images stuck in ImagePullBackOff/ErrImagePull"
+step "reconciling images across nodes, then checking for ghcr.io images stuck in ImagePullBackOff/ErrImagePull"
+reconcile_node_images
 bad_pods=()
 while IFS= read -r line; do
   [ -n "$line" ] && bad_pods+=("$line")
@@ -1109,17 +1342,27 @@ if [ "${#bad_pods[@]}" -eq 0 ]; then
 else
   log "  found ${#bad_pods[@]} pod(s) stuck on image pull: ${bad_pods[*]}"
   images_to_fix=()
+  copy_fixed=()
   for entry in "${bad_pods[@]}"; do
     ns="${entry%%/*}"
     pod="${entry#*/}"
     while IFS= read -r img; do
-      if [ -n "$img" ] && [[ "$img" == ghcr.io/* ]]; then
+      if [ -n "$img" ] && node_copied "$img"; then
+        # Just copied from another node: the pod needs a retry, not a registry pull.
+        copy_fixed+=("$entry")
+      elif [ -n "$img" ] && [[ "$img" == ghcr.io/* ]]; then
         images_to_fix+=("$img")
       fi
     done < <(kubectl get pod "$pod" -n "$ns" -o \
       jsonpath='{range .spec.initContainers[*]}{.image}{"\n"}{end}{range .spec.containers[*]}{.image}{"\n"}{end}' \
       2>/dev/null)
   done
+  if [ "${#copy_fixed[@]}" -gt 0 ]; then
+    log "  deleting ${#copy_fixed[@]} stuck pod(s) whose image was just copied between nodes, so they retry now"
+    for entry in "${copy_fixed[@]}"; do
+      kubectl delete pod "${entry#*/}" -n "${entry%%/*}" --ignore-not-found >/dev/null 2>&1 || true
+    done
+  fi
   if [ "${#images_to_fix[@]}" -gt 0 ]; then
     sorted_images=()
     while IFS= read -r line; do
@@ -1128,7 +1371,9 @@ else
     images_to_fix=("${sorted_images[@]}")
   fi
   if [ "${#images_to_fix[@]}" -eq 0 ]; then
-    log "  stuck pods found but none reference ghcr.io — not an auto-fixable case here, leaving as-is."
+    if [ "${#copy_fixed[@]}" -eq 0 ]; then
+      log "  stuck pods found but none reference ghcr.io — not an auto-fixable case here, leaving as-is."
+    fi
   else
     log "  resolving and pulling ${#images_to_fix[@]} ghcr.io image(s) by $IMAGE_PLATFORM digest via host Docker"
     imported_any=0
